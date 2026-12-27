@@ -1,0 +1,134 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.cli
+
+fn point(v: std.json.Value) -> photobleed.engine.Point fails { Problem } {
+    photobleed.engine.Point { x: component(v, 0, -100000.0, 100000.0)?, y: component(v, 1, -100000.0, 100000.0)? }
+}
+
+priv fn selection_rectangle(p: std.json.Value) -> photobleed.engine.Rect fails { Problem } {
+    let w = coord(p, "width")?
+    let h = coord(p, "height")?
+    if w <= 0 || h <= 0 { fail .Invalid("Width and height must be positive.") }
+    photobleed.engine.Rect.new(coord(p, "x")?, coord(p, "y")?, w, h)
+}
+
+fn stroke(mut ed: photobleed.engine.Editor, p: std.json.Value) fails { Problem, photobleed.engine.EditError } {
+    let pts = p.get_view("points") ?? fail Problem.Invalid("Missing points.")
+    if !pts.is_array() || pts.len() == 0 { fail Problem.Invalid("Expected at least one stroke point.") }
+    let path = Vec.new<photobleed.engine.StrokePoint>()
+    for i in 0..pts.len() {
+        let v = pts.at_view(i) ?? fail Problem.Invalid("Missing point.")
+        let xy = point(v)?
+        let pressure = if v.len() >= 3 { component(v, 2, 0.0, 1.0)? } else { 1.0f32 }
+        path.push(photobleed.engine.StrokePoint { x: xy.x, y: xy.y, pressure })
+    }
+    let target = string(p, "target", "pixels")?
+    if target != "pixels" && target != "mask" { fail Problem.Invalid("Expected pixels or mask.") }
+    let clear = string(p, "mode", "normal")? == "clear"
+    let brush = photobleed.engine.Brush {
+        size: number(p, "size", 20.0, 0.5, 5000.0)?, hardness: number(p, "hardness", 1.0, 0.0, 1.0)?,
+        opacity: number(p, "opacity", 1.0, 0.0, 1.0)?, flow: number(p, "flow", 1.0, 0.0, 1.0)?,
+        spacing: number(p, "spacing", 0.1, 0.0, 10.0)?, color: color(p, "color", "black")?,
+        mode: if clear { photobleed.engine.BlendMode.Normal } else { blend(p, "mode")? },
+        erase: clear || boolean(p, "erase", false)?, target_mask: target == "mask"
+    }
+    ed.stroke(brush, path)?
+}
+
+fn gradient(mut ed: photobleed.engine.Editor, p: std.json.Value) fails { Problem, photobleed.engine.EditError } {
+    let start = point(p.get_view("from") ?? fail Problem.Invalid("Missing from."))?
+    let end = point(p.get_view("to") ?? fail Problem.Invalid("Missing to."))?
+    let kind: photobleed.engine.GradientKind = match string(p, "style", "linear")? {
+        "linear" => .Linear, "radial" => .Radial, "angle" => .Angle, "reflected" => .Reflected, "diamond" => .Diamond
+        _ => fail Problem.Invalid("Unknown gradient style.")
+    }
+    let a = photobleed.engine.Rgba.black()
+    let b = photobleed.engine.Rgba.white()
+    if p.get_view("colors") is .Some(colors) {
+        if !colors.is_array() || colors.len() != 2 { fail Problem.Invalid("Expected two gradient colors.") }
+        let c0 = colors.at_view(0) ?? fail Problem.Invalid("Missing first color.")
+        let c1 = colors.at_view(1) ?? fail Problem.Invalid("Missing second color.")
+        a = rgba(c0.as_str() ?? fail Problem.Invalid("Expected first color."))?
+        b = rgba(c1.as_str() ?? fail Problem.Invalid("Expected second color."))?
+    }
+    let reverse = boolean(p, "reverse", false)?
+    let g = photobleed.engine.Gradient { kind, x0: start.x, y0: start.y, x1: end.x, y1: end.y,
+        from: if reverse { b } else { a }, to: if reverse { a } else { b },
+        opacity: number(p, "opacity", 100.0, 1.0, 100.0)? / 100.0, mode: blend(p, "mode")? }
+    ed.gradient(g)?
+}
+
+fn select(mut ed: photobleed.engine.Editor, id: str, p: std.json.Value) fails { Problem, photobleed.engine.EditError } {
+    let op: photobleed.engine.SelectOp = match string(p, "mode", "replace")? {
+        "replace" => .Replace, "add" => .Add, "subtract" => .Subtract, "intersect" => .Intersect
+        _ => fail Problem.Invalid("Unknown selection mode.")
+    }
+    match id {
+        "select.all" => ed.select_all()?
+        "select.deselect" => ed.deselect()?
+        "select.inverse" => ed.select_inverse()?
+        "select.rect" => {
+            let r = selection_rectangle(p)?
+            if boolean(p, "ellipse", false)? { ed.select_ellipse(r, op)? } else { ed.select_rect(r, op)? }
+        }
+        "select.lasso" => {
+            let pts = p.get_view("points") ?? fail Problem.Invalid("Missing points.")
+            let path = Vec.new<photobleed.engine.Point>()
+            for i in 0..pts.len() { path.push(point(pts.at_view(i) ?? fail Problem.Invalid("Invalid lasso point."))?) }
+            ed.select_polygon(path, op)?
+        }
+        "select.magicWand" => ed.select_wand(coord(p, "x")?, coord(p, "y")?, integer(p, "tolerance", 32, 0, 255)?,
+            boolean(p, "contiguous", true)?, op)?
+        "select.modify.expand" => ed.grow_selection(integer(p, "radius", 1, 1, 500)?)?
+        "select.modify.contract" => ed.shrink_selection(integer(p, "radius", 1, 1, 500)?)?
+        "select.modify.feather" => ed.feather_selection(number(p, "radius", 1.0, 0.1, 1000.0)?)?
+        _ => fail Problem.Invalid("Unknown selection command.")
+    }
+    let feather = number(p, "feather", 0.0, 0.0, 1000.0)?
+    if feather > 0.0 { ed.feather_selection(feather)? }
+}
+
+priv fn geometry(p: std.json.Value, kind: str) -> photobleed.engine.Shape fails { Problem } {
+    if kind == "line" {
+        let a = point(p.get_view("from") ?? fail Problem.Invalid("Missing from."))?
+        let b = point(p.get_view("to") ?? fail Problem.Invalid("Missing to."))?
+        return .Line { x0: a.x, y0: a.y, x1: b.x, y1: b.y, width: number(p, "weight", 1.0, 0.1, 10000.0)? }
+    }
+    let v = p.get_view("rect") ?? fail Problem.Invalid("Missing rect.")
+    let xy = point(v)?
+    let w = component(v, 2, 1.0, 30000.0)?.round().to_i32()
+    let h = component(v, 3, 1.0, 30000.0)?.round().to_i32()
+    let r = photobleed.engine.Rect.new(xy.x.round().to_i32(), xy.y.round().to_i32(), w, h)
+    match kind {
+        "rect" => .Rect { r }
+        "ellipse" => .Ellipse { r }
+        "roundedRect" => .RoundRect { r, radius: number(p, "radii", 10.0, 0.0, 30000.0)? }
+        "triangle" => .Polygon { points: [
+            photobleed.engine.Point { x: xy.x + w.to_f32() / 2.0, y: xy.y },
+            photobleed.engine.Point { x: xy.x + w.to_f32(), y: xy.y + h.to_f32() },
+            photobleed.engine.Point { x: xy.x, y: xy.y + h.to_f32() }] }
+        _ => fail Problem.Invalid("Unsupported shape.")
+    }
+}
+
+// Shape commands create a separate raster layer that can be moved or masked.
+fn shape(mut ed: photobleed.engine.Editor, p: std.json.Value) fails { Problem, photobleed.engine.EditError } {
+    let kind = string(p, "kind", "rect")?
+    if kind == "rectangle" { kind = "rect" }
+    let s = geometry(p, kind)?
+    let style = photobleed.engine.ShapeStyle { fill: .None, stroke: .None, stroke_width: 1.0 }
+    if !(p.get_view("fill") is .Some(f) && f.is_null()) { style.fill = .Some(color(p, "fill", "black")?) }
+    if p.get_view("stroke") is .Some(v) && !v.is_null() {
+        if !v.is_object() { fail Problem.Invalid("Expected a stroke object.") }
+        check_keys("stroke", v, "width color opacity align")?
+        if string(v, "align", "center")? != "center" { fail Problem.Invalid("Only centered strokes are supported.") }
+        let c = color(v, "color", "black")?
+        c.a = (c.a.to_f32() * number(v, "opacity", 100.0, 0.0, 100.0)? / 100.0).round().to_u8()
+        style.stroke = .Some(c)
+        style.stroke_width = number(v, "width", 1.0, 0.0, 10000.0)?
+    }
+    if style.fill.is_none() && style.stroke.is_none() { fail Problem.Invalid("Specify a fill or a stroke.") }
+    let _ = ed.add_layer(kind)?
+    ed.shape(s, style)?
+}

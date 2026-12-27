@@ -1,0 +1,644 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Behaviour follows storytold/photocraft 0766dece: crates/engine/src/cmd, crates/doc/src/lib.rs.
+// Layer, mask, selection and clipboard operations of the editor.
+namespace photobleed.engine
+
+/// Pixels cut or copied, and where they came from.
+pub struct Clip { pub image: Image, pub x: i32, pub y: i32 }
+
+fn Editor.find(ed: Editor, id: u64) -> u64 fails { EditError } { ed.doc.index_of(id) ?? fail EditError.NoLayer }
+
+/// Layers move with their id, so reordering is moving values between two lists.
+priv fn reorder(mut d: Document, order: Vec<u64>) {
+    let pool: Vec<Layer> = std.mem.replace(mut d.layers, [])
+    for id in order {
+        for k in 0..pool.len() {
+            if pool[k].id == id {
+                let l = pool.swap_remove(k) ?? break
+                d.layers.push(move l)
+                break
+            }
+        }
+    }
+    for l in move pool { d.layers.push(move l) }
+}
+
+/// Adds the ids of the level `parent` in order, each group after its children.
+priv fn tree_order(d: Document, parent: u64, mut out: Vec<u64>, depth: i32) {
+    if depth > 100 { return }
+    for l in d.layers {
+        if l.parent != parent || l.id == parent { continue }
+        if l.is_group() { tree_order(d, l.id, mut out, depth + 1) }
+        out.push(l.id)
+    }
+}
+
+/// Puts every group right after its children.
+priv fn arrange(mut d: Document) {
+    let order: Vec<u64> = []
+    tree_order(d, 0, mut order, 0)
+    reorder(mut d, order)
+}
+
+/// Places the layer `id`, just pushed, above the layer that was active and in its group.
+fn Editor.place_above(mut ed: Editor, id: u64, above: u64) {
+    let i = ed.doc.index_of(above) ?? return
+    let k = ed.doc.index_of(id) ?? return
+    ed.doc.layers[k].parent = ed.doc.layers[i].parent
+    let order: Vec<u64> = []
+    for l in ed.doc.layers {
+        if l.id == id { continue }
+        order.push(l.id)
+        if l.id == above { order.push(id) }
+    }
+    reorder(mut ed.doc, order)
+    arrange(mut ed.doc)
+}
+
+fn Editor.insert_layer(mut ed: Editor, label: str, move l: Layer) -> u64 {
+    ed.begin(label)
+    let above = ed.doc.active
+    let id = ed.doc.push_layer(move l)
+    ed.place_above(id, above)
+    ed.commit()
+    id
+}
+
+/// An empty pixel layer above the active one.
+pub fn Editor.add_layer(mut ed: Editor, name: str) -> u64 fails { EditError } {
+    ed.insert_layer("New Layer", move Layer.pixel(name, move Image.new(0, 0), 0, 0))
+}
+
+pub fn Editor.add_image_layer(mut ed: Editor, name: str, move im: Image, x: i32, y: i32) -> u64 fails { EditError } {
+    if !valid_size(im.width, im.height) { fail EditError.BadSize }
+    ed.insert_layer("Place Image", move Layer.pixel(name, move im, coord(x), coord(y)))
+}
+
+pub fn Editor.add_group(mut ed: Editor, name: str) -> u64 fails { EditError } { ed.insert_layer("New Group", move Layer.group(name)) }
+
+/// An adjustment layer; a selection becomes its mask.
+pub fn Editor.add_adjustment(mut ed: Editor, name: str, move a: Adjust) -> u64 fails { EditError } {
+    let l = Layer.adjustment(name, move a)
+    if ed.doc.selection is .Some(m) { l.mask = .Some(m.duplicate()) }
+    ed.insert_layer("New Adjustment Layer", move l)
+}
+
+/// Changes the settings of an adjustment layer.
+pub fn Editor.set_adjustment(mut ed: Editor, id: u64, move a: Adjust) fails { EditError } {
+    let i = ed.find(id)?
+    if !(ed.doc.layers[i].kind is .Adjustment(_)) { fail EditError.BadArgument }
+    ed.begin("Edit Adjustment")
+    ed.doc.layers[i].kind = LayerKind.Adjustment(move a)
+    ed.commit_adjustment()
+}
+
+/// Takes the layers of `ids` out of the document into the history.
+fn Editor.remove_layers(mut ed: Editor, ids: Vec<u64>) {
+    let pool: Vec<Layer> = std.mem.replace(mut ed.doc.layers, [])
+    for l in move pool {
+        if ids.contains(l.id) { ed.keep_layer(move l) } else { ed.doc.layers.push(move l) }
+    }
+}
+
+/// The layer and everything inside it.
+fn Editor.family(ed: Editor, id: u64) -> Vec<u64> { [l.id for l in ed.doc.layers if ed.doc.is_inside(l.id, id)] }
+
+/// Deletes the layer and, for a group, what it holds.
+pub fn Editor.delete_layer(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.find(id)?
+    if ed.doc.layers[i].locked { fail EditError.Locked }
+    let gone = ed.family(id)
+    if gone.len() == ed.doc.layers.len() { fail EditError.LastLayer }
+    ed.begin("Delete Layer")
+    let active_gone = gone.contains(ed.doc.active)
+    let below = if i >= gone.len() { i - gone.len() } else { 0 }
+    ed.remove_layers(gone)
+    if active_gone {
+        let n = ed.doc.layers.len()
+        ed.doc.active = if n == 0 { 0 } else { ed.doc.layers[std.num.min(below, n - 1)].id }
+    }
+    ed.commit()
+}
+
+pub fn Editor.duplicate_layer(mut ed: Editor, id: u64) -> u64 fails { EditError } {
+    let _ = ed.find(id)?
+    ed.begin("Duplicate Layer")
+    let from = ed.family(id)
+    let made: Vec<u64> = []
+    let top: u64 = 0
+    for old in from {
+        let i = ed.doc.index_of(old) ?? continue
+        let l = layer_shell(ed.doc.layers[i])
+        l.background = false
+        l.image = ed.doc.layers[i].image.duplicate()
+        if ed.doc.layers[i].mask is .Some(m) { l.mask = .Some(m.duplicate()) }
+        l.name = if old == id { "${l.name} copy" } else { l.name.clone() }
+        let new = ed.doc.push_layer(move l)
+        made.push(new)
+        if old == id { top = new }
+    }
+    // Children point at the new group.
+    for k in 0..made.len() {
+        let i = ed.doc.index_of(made[k]) ?? continue
+        for j in 0..from.len() {
+            if from[j] != id && made[k] == top { continue }
+            if ed.doc.layers[i].parent == from[j] && made[k] != top {
+                ed.doc.layers[i].parent = made[j]
+                break
+            }
+        }
+    }
+    ed.place_above(top, id)
+    ed.doc.active = top
+    ed.commit()
+    top
+}
+
+/// Moves the layer to `to_index` in the bottom to top list; a group takes its content along.
+pub fn Editor.reorder_layer(mut ed: Editor, id: u64, to_index: u64) fails { EditError } {
+    let _ = ed.find(id)?
+    if to_index >= ed.doc.layers.len() { fail EditError.BadArgument }
+    if ed.doc.is_background(id) { fail EditError.Locked }
+    ed.begin("Reorder Layer")
+    let moved = ed.family(id)
+    let order = [l.id for l in ed.doc.layers if !moved.contains(l.id)]
+    // The index counts the group's content too, which sits below it.
+    let at = std.num.min(to_index + 1 - std.num.min(moved.len(), to_index + 1), order.len())
+    if at == 0 && ed.doc.is_background(ed.doc.layers[0].id) { at = 1 }
+    let out: Vec<u64> = []
+    for k in 0..order.len() + 1 {
+        if k == at { for m in moved { out.push(m) } }
+        if k < order.len() { out.push(order[k]) }
+    }
+    reorder(mut ed.doc, out)
+    arrange(mut ed.doc)
+    ed.commit()
+}
+
+/// Makes the layer active. Not an undo step.
+pub fn Editor.select_layer(mut ed: Editor, id: u64) fails { EditError } {
+    let _ = ed.find(id)?
+    ed.end_stroke()
+    ed.doc.active = id
+    ed.revision = ed.revision + 1
+}
+
+pub fn Editor.rename_layer(mut ed: Editor, id: u64, name: str) fails { EditError } {
+    let i = ed.find(id)?
+    ed.begin("Rename Layer")
+    ed.doc.layers[i].name = name.clone()
+    ed.commit()
+}
+
+pub fn Editor.set_visible(mut ed: Editor, id: u64, on: bool) fails { EditError } {
+    let i = ed.find(id)?
+    ed.begin(if on { "Show Layer" } else { "Hide Layer" })
+    ed.doc.layers[i].visible = on
+    ed.commit()
+}
+
+pub fn Editor.set_locked(mut ed: Editor, id: u64, on: bool) fails { EditError } {
+    let i = ed.find(id)?
+    ed.begin(if on { "Lock Layer" } else { "Unlock Layer" })
+    ed.doc.layers[i].locked = on
+    ed.commit()
+}
+
+pub fn Editor.set_opacity(mut ed: Editor, id: u64, v: f32) fails { EditError } {
+    let i = ed.find(id)?
+    if !finite(v) { fail EditError.BadArgument }
+    ed.begin("Opacity Change")
+    if v < 1.0 { ed.doc.background_to_layer(id) }
+    ed.doc.layers[i].opacity = v.clamp(0.0, 1.0)
+    ed.commit()
+}
+
+pub fn Editor.set_fill(mut ed: Editor, id: u64, v: f32) fails { EditError } {
+    let i = ed.find(id)?
+    if !finite(v) { fail EditError.BadArgument }
+    ed.begin("Fill Opacity Change")
+    if v < 1.0 { ed.doc.background_to_layer(id) }
+    ed.doc.layers[i].fill = v.clamp(0.0, 1.0)
+    ed.commit()
+}
+
+/// PassThrough is for groups only.
+pub fn Editor.set_blend(mut ed: Editor, id: u64, mode: BlendMode) fails { EditError } {
+    let i = ed.find(id)?
+    if mode == BlendMode.PassThrough && !ed.doc.layers[i].is_group() { fail EditError.BadArgument }
+    ed.begin("Blending Change")
+    if mode != BlendMode.Normal { ed.doc.background_to_layer(id) }
+    ed.doc.layers[i].blend = mode
+    ed.commit()
+}
+
+pub fn Editor.set_clipped(mut ed: Editor, id: u64, on: bool) fails { EditError } {
+    let i = ed.find(id)?
+    if on && ed.doc.is_background(id) { fail EditError.BadArgument }
+    ed.begin(if on { "Create Clipping Mask" } else { "Release Clipping Mask" })
+    ed.doc.layers[i].clipped = on
+    ed.commit()
+}
+
+/// Groups inside each other.
+priv const MOST_NESTED: u64 = 64
+
+/// Groups around the layer, itself included.
+priv fn Document.depth(d: Document, id: u64) -> u64 {
+    let n: u64 = 0
+    let at = id
+    while at != 0 && n <= d.layers.len() {
+        n = n + 1
+        at = if d.index_of(at) is .Some(i) { d.layers[i].parent } else { 0 }
+    }
+    n
+}
+
+/// Levels the layer and its content take.
+fn Editor.height(ed: Editor, id: u64) -> u64 {
+    let base = ed.doc.depth(id)
+    let most: u64 = 1
+    for f in ed.family(id) { most = std.num.max(most, ed.doc.depth(f) + 1 - base) }
+    most
+}
+
+/// Moves the layer to the top of the group `parent`, or of the document for 0.
+pub fn Editor.set_parent(mut ed: Editor, id: u64, parent: u64) fails { EditError } {
+    let i = ed.find(id)?
+    if parent != 0 {
+        let p = ed.find(parent)?
+        if !ed.doc.layers[p].is_group() || ed.doc.is_inside(parent, id) { fail EditError.BadArgument }
+        if ed.doc.depth(parent) + ed.height(id) > MOST_NESTED { fail EditError.BadArgument }
+    }
+    if ed.doc.layers[i].parent == parent { return }
+    if ed.doc.is_background(id) { fail EditError.Locked }
+    ed.begin("Move Layer to Group")
+    ed.doc.layers[i].parent = parent
+    let order = [l.id for l in ed.doc.layers if l.id != id]
+    order.push(id)
+    reorder(mut ed.doc, order)
+    arrange(mut ed.doc)
+    ed.commit()
+}
+
+/// The layer drawn right under `i` in the same group.
+fn Editor.below(ed: Editor, i: u64) -> Option<u64> {
+    let k = i
+    while k > 0 {
+        k = k - 1
+        if ed.doc.layers[k].parent == ed.doc.layers[i].parent { return .Some(k) }
+    }
+    .None
+}
+
+/// Merges the layer into the pixel layer under it. The lower layer's mask, opacity and fill are applied.
+pub fn Editor.merge_down(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.find(id)?
+    let b = ed.below(i) ?? fail EditError.NoLayer
+    if ed.doc.layers[i].locked || ed.doc.layers[b].locked { fail EditError.Locked }
+    if !ed.doc.layers[b].is_pixel() { fail EditError.NotPixel }
+    let top: view Layer = ed.doc.layers[i]
+    let area = ed.doc.layers[b].bounds()
+    if top.is_pixel() && !top.clipped { area = area.union(top.bounds()) }
+    if top.is_group() { area = area.union(ed.doc.rect()) }
+    if !area.is_empty() && !valid_size(area.w, area.h) { fail EditError.BadSize }
+    let out = merge_pair(ed.doc, b, i, area)
+    ed.begin("Merge Down")
+    let gone = ed.family(id)
+    let base = ed.doc.layers[b].id
+    ed.swap_image(b, move out)
+    if ed.doc.layers[b].mask is .Some(_) { ed.swap_mask(b, .None) }
+    ed.doc.layers[b].x = area.x
+    ed.doc.layers[b].y = area.y
+    ed.doc.layers[b].opacity = 1.0
+    ed.doc.layers[b].fill = 1.0
+    ed.remove_layers(gone)
+    ed.doc.active = base
+    ed.commit()
+}
+
+priv fn merge_pair(d: Document, lower: u64, upper: u64, area: Rect) -> Image {
+    let out = Image.new(area.w, area.h)
+    let top: view Layer = d.layers[upper]
+    let base: view Layer = d.layers[lower]
+    let y: i32 = 0
+    while y < area.h {
+        let band = Rect.new(area.x, area.y + y, area.w, std.num.min(BAND, area.h - y))
+        let buf = clear_pixels(band)
+        let k = unit_or(base.opacity, 1.0) * unit_or(base.fill, 1.0)
+        let i: u64 = 0
+        for py in band.y..band.y + band.h {
+            for px in band.x..band.x + band.w {
+                let p = Px.from_rgba(base.image.get(px - base.x, py - base.y))
+                p.a = p.a * k * base.shows(px, py)
+                buf[i] = p
+                i = i + 1
+            }
+        }
+        if top.clipped { render_clip(d, top, band, mut buf) } else if top.visible { render_unit(d, top, [], band, mut buf) }
+        write_pixels(mut out, buf, Rect.new(0, y, band.w, band.h))
+        y = y + BAND
+    }
+    out
+}
+
+/// Replaces the visible layers by one; hidden top-level layers stay.
+pub fn Editor.merge_visible(mut ed: Editor) fails { EditError } {
+    let shown = [l.id for l in ed.doc.layers if l.parent == 0 && l.visible]
+    if shown.len() == 0 { fail EditError.NoLayer }
+    let im = ed.doc.composite()
+    ed.begin("Merge Visible")
+    let gone = [l.id for l in ed.doc.layers if ids_hold(ed.doc, shown, l.id)]
+    // The new layer takes the place of the lowest visible one.
+    let under: u64 = 0
+    for l in ed.doc.layers {
+        if gone.contains(l.id) { break }
+        under = l.id
+    }
+    let name = ed.doc.layers[ed.doc.index_of(shown[0]) ?? 0].name.clone()
+    let merged = Layer.pixel(name, move im, 0, 0)
+    merged.background = ed.doc.is_background(shown[0])
+    ed.remove_layers(gone)
+    let id = ed.doc.push_layer(move merged)
+    let order: Vec<u64> = if under == 0 { [id] } else { [] }
+    for l in ed.doc.layers {
+        if l.id == id { continue }
+        order.push(l.id)
+        if l.id == under { order.push(id) }
+    }
+    reorder(mut ed.doc, order)
+    arrange(mut ed.doc)
+    ed.commit()
+}
+
+priv fn ids_hold(d: Document, tops: Vec<u64>, id: u64) -> bool {
+    for t in tops { if d.is_inside(id, t) { return true } }
+    false
+}
+
+/// One opaque Background layer over white.
+pub fn Editor.flatten(mut ed: Editor) fails { EditError } {
+    if ed.doc.layers.len() == 0 { fail EditError.NoLayer }
+    let im = ed.doc.composite()
+    let white = Px { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let i: u64 = 0
+    while i < im.pixels.len() {
+        let a = im.pixels[i + 3]
+        if a != 255 {
+            let p = composite_px(BlendMode.Normal, white, Px { r: unit(im.pixels[i]), g: unit(im.pixels[i + 1]), b: unit(im.pixels[i + 2]), a: unit(a) }, 1.0)
+            im.pixels[i] = to_byte(p.r)
+            im.pixels[i + 1] = to_byte(p.g)
+            im.pixels[i + 2] = to_byte(p.b)
+            im.pixels[i + 3] = 255
+        }
+        i = i + 4
+    }
+    ed.begin("Flatten Image")
+    let gone = [l.id for l in ed.doc.layers]
+    ed.remove_layers(gone)
+    ed.doc.push_layer(move Layer.pixel("Background", move im, 0, 0))
+    ed.doc.layers[0].background = true
+    ed.commit()
+}
+
+// ---- masks ----
+
+/// A mask from the selection, or one that shows everything. The selection ends, as in Photoshop.
+pub fn Editor.add_mask(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.find(id)?
+    if ed.doc.layers[i].mask is .Some(_) { fail EditError.BadArgument }
+    ed.begin("Add Layer Mask")
+    ed.doc.background_to_layer(id)
+    // Nothing past the canvas is selected.
+    let m = if ed.doc.selection is .Some(s) { Mask { width: s.width, height: s.height, data: s.data.clone(), outside: 0 } } else { Mask.filled(ed.doc.width, ed.doc.height, 255) }
+    ed.swap_mask(i, .Some(move m))
+    ed.doc.layers[i].mask_enabled = true
+    if ed.doc.selection is .Some(_) { ed.swap_selection(.None) }
+    ed.commit()
+}
+
+fn Editor.masked(ed: Editor, id: u64) -> u64 fails { EditError } {
+    let i = ed.find(id)?
+    if ed.doc.layers[i].mask is .None { fail EditError.BadArgument }
+    i
+}
+
+pub fn Editor.delete_mask(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.masked(id)?
+    ed.begin("Delete Layer Mask")
+    ed.swap_mask(i, .None)
+    ed.commit()
+}
+
+/// Multiplies the mask into the layer's alpha and removes it.
+pub fn Editor.apply_mask(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.masked(id)?
+    if ed.doc.layers[i].locked { fail EditError.Locked }
+    if !ed.doc.layers[i].is_pixel() { fail EditError.NotPixel }
+    ed.begin("Apply Layer Mask")
+    ed.save_image(i)
+    let taken: Option<Mask> = std.mem.replace(mut ed.doc.layers[i].mask, .None)
+    if move taken is .Some(m) {
+        let b = ed.doc.layers[i].bounds()
+        let k: u64 = 3
+        for y in b.y..b.y + b.h {
+            for x in b.x..b.x + b.w {
+                let a = ed.doc.layers[i].image.pixels[k].to_u32() * m.at(x, y).to_u32()
+                ed.doc.layers[i].image.pixels[k] = ((a + 127) / 255).to_u8()
+                k = k + 4
+            }
+        }
+        ed.keep(move Plane { layer: id, kind: PlaneKind.LayerMask, data: PlaneData.Cover(.Some(move m)) })
+    }
+    ed.commit()
+}
+
+pub fn Editor.invert_mask(mut ed: Editor, id: u64) fails { EditError } {
+    let i = ed.masked(id)?
+    ed.begin("Invert Mask")
+    if ed.doc.layers[i].mask is .Some(m) {
+        let out = m.duplicate()
+        out.invert()
+        ed.swap_mask(i, .Some(move out))
+    }
+    ed.commit()
+}
+
+pub fn Editor.set_mask_enabled(mut ed: Editor, id: u64, on: bool) fails { EditError } {
+    let i = ed.masked(id)?
+    ed.begin(if on { "Enable Layer Mask" } else { "Disable Layer Mask" })
+    ed.doc.layers[i].mask_enabled = on
+    ed.commit()
+}
+
+// ---- selection ----
+
+/// Makes `m` the selection; one with nothing in it deselects.
+fn Editor.put_selection(mut ed: Editor, label: str, move m: Mask) {
+    ed.begin(label)
+    if m.bounds().is_empty() { ed.swap_selection(.None) } else { ed.swap_selection(.Some(move m)) }
+    ed.commit()
+}
+
+/// Replaces the selection by a document sized mask.
+pub fn Editor.set_selection(mut ed: Editor, move m: Mask) fails { EditError } {
+    if m.width != ed.doc.width || m.height != ed.doc.height { fail EditError.BadSize }
+    ed.put_selection("Load Selection", move m)
+}
+
+pub fn Editor.select_rect(mut ed: Editor, r: Rect, op: SelectOp) fails { EditError } {
+    let m = combine_masks(ed.doc.selection, rect_mask(ed.doc.width, ed.doc.height, r), op)
+    ed.put_selection("Rectangular Marquee", move m)
+}
+
+pub fn Editor.select_ellipse(mut ed: Editor, r: Rect, op: SelectOp) fails { EditError } {
+    let m = combine_masks(ed.doc.selection, ellipse_mask(ed.doc.width, ed.doc.height, r), op)
+    ed.put_selection("Elliptical Marquee", move m)
+}
+
+pub fn Editor.select_polygon(mut ed: Editor, points: [Point], op: SelectOp) fails { EditError } {
+    if points.len() < 3 { fail EditError.BadArgument }
+    for p in points { if !finite(p.x) || !finite(p.y) { fail EditError.BadArgument } }
+    let m = combine_masks(ed.doc.selection, polygon_mask(ed.doc.width, ed.doc.height, points), op)
+    ed.put_selection("Lasso", move m)
+}
+
+/// Selects colours like the one at (x, y) on the active layer, or in the whole image when it has no pixels.
+pub fn Editor.select_wand(mut ed: Editor, x: i32, y: i32, tolerance: i32, contiguous: bool, op: SelectOp) fails { EditError } {
+    if x < 0 || y < 0 || x >= ed.doc.width || y >= ed.doc.height { fail EditError.BadArgument }
+    let inside = op == SelectOp.Subtract || op == SelectOp.Intersect
+    let none: Option<Mask> = .None
+    let found = if inside { wand_mask(ed.sampled(), x, y, tolerance, contiguous, ed.doc.selection) } else { wand_mask(ed.sampled(), x, y, tolerance, contiguous, none) }
+    let m = combine_masks(ed.doc.selection, found, op)
+    ed.put_selection("Magic Wand", move m)
+}
+
+pub fn Editor.select_all(mut ed: Editor) fails { EditError } {
+    ed.put_selection("Select All", move Mask.filled(ed.doc.width, ed.doc.height, 255))
+}
+
+pub fn Editor.deselect(mut ed: Editor) fails { EditError } {
+    ed.begin("Deselect")
+    ed.swap_selection(.None)
+    ed.commit()
+}
+
+fn Editor.selected(ed: Editor) -> Mask fails { EditError } {
+    if ed.doc.selection is .Some(m) { m.duplicate() } else { fail EditError.NoSelection }
+}
+
+pub fn Editor.select_inverse(mut ed: Editor) fails { EditError } {
+    let m = ed.selected()?
+    m.invert()
+    ed.put_selection("Select Inverse", move m)
+}
+
+pub fn Editor.grow_selection(mut ed: Editor, n: i32) fails { EditError } {
+    if n < 0 || n > 500 { fail EditError.BadArgument }
+    let m = morph(ed.selected()?, n, true)
+    ed.put_selection("Expand", move m)
+}
+
+pub fn Editor.shrink_selection(mut ed: Editor, n: i32) fails { EditError } {
+    if n < 0 || n > 500 { fail EditError.BadArgument }
+    let m = morph(ed.selected()?, n, false)
+    ed.put_selection("Contract", move m)
+}
+
+pub fn Editor.feather_selection(mut ed: Editor, radius: f32) fails { EditError } {
+    if !finite(radius) || radius < 0.0 || radius > 1000.0 { fail EditError.BadArgument }
+    let m = feather_mask(ed.selected()?, radius)
+    ed.put_selection("Feather", move m)
+}
+
+// ---- clipboard and moving ----
+
+/// The selected pixels of the active layer.
+pub fn Editor.copy_selection(ed: Editor) -> Clip fails { EditError } {
+    let i = ed.find(ed.doc.active)?
+    let l: view Layer = ed.doc.layers[i]
+    if !l.is_pixel() { fail EditError.NotPixel }
+    let r = if ed.doc.selection is .Some(m) { m.bounds().intersect(l.bounds()) } else { l.bounds() }
+    if r.is_empty() { fail EditError.NoSelection }
+    let im = l.image.cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
+    if ed.doc.selection is .Some(m) {
+        let k: u64 = 3
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                im.pixels[k] = ((im.pixels[k].to_u32() * m.get(x, y).to_u32() + 127) / 255).to_u8()
+                k = k + 4
+            }
+        }
+    }
+    Clip { image: move im, x: r.x, y: r.y }
+}
+
+pub fn Editor.cut_selection(mut ed: Editor) -> Clip fails { EditError } {
+    let i = ed.pixel_target()?
+    let c = ed.copy_selection()?
+    ed.begin("Cut")
+    ed.clear_selected(i)
+    ed.commit()
+    c
+}
+
+/// The clip as a new layer above the active one.
+pub fn Editor.paste(mut ed: Editor, name: str, move c: Clip) -> u64 fails { EditError } {
+    if !valid_size(c.image.width, c.image.height) { fail EditError.BadSize }
+    let x = coord(c.x)
+    let y = coord(c.y)
+    ed.insert_layer("Paste", move Layer.pixel(name, move c.image, x, y))
+}
+
+/// Moves the layer, or a group with its content. Masks move along and keep what leaves the canvas.
+pub fn Editor.move_layer(mut ed: Editor, id: u64, dx: i32, dy: i32) fails { EditError } {
+    let i = ed.find(id)?
+    if ed.doc.layers[i].locked || ed.doc.is_background(id) { fail EditError.Locked }
+    if dx == 0 && dy == 0 { return }
+    let all = ed.family(id)
+    let masks: Vec<Option<Mask>> = []
+    for l in ed.doc.layers {
+        let moves = all.contains(l.id)
+        if moves && l.mask is .Some(m) {
+            // By as much as the layer moves, which its limit may cut short.
+            let r = Rect.new(coord(l.x) - moved_to(l.x, dx), coord(l.y) - moved_to(l.y, dy), m.width, m.height)
+            masks.push(.Some(m.reframed(r)?))
+        } else { masks.push(.None) }
+    }
+    ed.begin("Move")
+    for k in 0..ed.doc.layers.len() {
+        if !all.contains(ed.doc.layers[k].id) { continue }
+        ed.doc.layers[k].x = moved_to(ed.doc.layers[k].x, dx)
+        ed.doc.layers[k].y = moved_to(ed.doc.layers[k].y, dy)
+    }
+    ed.put_masks(move masks)
+    ed.commit()
+}
+
+priv fn moved_to(v: i32, by: i32) -> i32 { coord(coord(v) + coord(by)) }
+
+/// Moves the selected pixels of the active layer and the selection with them. Pixels that leave the canvas stay on the layer.
+pub fn Editor.move_selection_pixels(mut ed: Editor, dx: i32, dy: i32) fails { EditError } {
+    let i = ed.pixel_target()?
+    if ed.doc.selection is .None { return ed.move_layer(ed.doc.active, dx, dy)? }
+    let c = ed.lift_selected(i)?
+    let at = Rect.new(coord(c.at.x) + coord(dx), coord(c.at.y) + coord(dy), c.at.w, c.at.h)
+    let bounds = ed.doc.layers[i].bounds().union(at)
+    let out = c.laid(ed.doc.layers[i].bounds(), at, c.piece)?
+    let r = Rect.new(-coord(dx), -coord(dy), ed.doc.width, ed.doc.height)
+    let shifted: Option<Mask> = .None
+    if ed.doc.selection is .Some(m) { shifted = .Some(m.cropped(r, 0)) }
+    ed.begin("Move Selection")
+    ed.swap_image(i, move out)
+    ed.doc.layers[i].x = bounds.x
+    ed.doc.layers[i].y = bounds.y
+    ed.reselect(move shifted)
+    ed.commit()
+}
+
+/// Makes `m` the selection within an operation; one with nothing in it deselects.
+fn Editor.reselect(mut ed: Editor, move m: Option<Mask>) {
+    let none = if m is .Some(k) { k.bounds().is_empty() } else { true }
+    if none { ed.swap_selection(.None) } else { ed.swap_selection(move m) }
+}

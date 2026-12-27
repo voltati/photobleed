@@ -1,0 +1,12 @@
+Photobleed is a modified Blood port of PhotoCraft main at 0766dece.
+The upstream workspace version is 0.24.6. The v0.24.6 release used for
+comparison differs from this source revision.
+Original source https://github.com/storytold/photocraft/tree/0766dece52dc6cc62ffd9a490051f65dd1bbe72a
+
+PhotoCraft
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+The upstream brand assets and third-party bundles are excluded.
+Full upstream notices are available at https://github.com/storytold/photocraft/blob/0766dece52dc6cc62ffd9a490051f65dd1bbe72a/NOTICE

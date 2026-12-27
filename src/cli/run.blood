@@ -1,0 +1,126 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft apps/photocraft-cli/src/{document,output}.rs
+namespace photobleed.cli
+
+priv fn line(s: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$s\n") ?? fail .Invalid("Could not write command output.")
+}
+
+priv fn help() needs { std.sys.Stdio } fails { Problem } {
+    line("Photobleed")?
+    line("  photobleed serve [--no-gpu] [--automation-read-root DIR] [--automation-write-root DIR]")?
+    line("  Serve keeps one session open for JSON lines over stdin and stdout.")?
+    line("  photobleed info FILE [--compact]")?
+    line("  photobleed convert IN OUT [--format EXT] [--quality 1..100] [--in-place]")?
+    line("  photobleed run (FILE | --new JSON) [--cmd ID [--params JSON]]... [--out FILE]")?
+    line("  photobleed commands [ID | GROUP | --filter TEXT] [--json]")?
+    line("  photobleed batch --actions FILE [--action NAME] --in DIR --out DIR [--recursive]")?
+    line("  Batch options include --naming '{name}-{serial:2}.{ext}', --start-serial N, --stop-on-error and --error-log FILE.")?
+    line("  Run and batch take the same export options as convert. Flat exports omit metadata.")?
+    line("  Use .pbleed to keep the selection, layer masks, adjustments and groups.")?
+}
+
+priv fn uses_history(steps: Vec<Step>) -> bool {
+    for step in steps {
+        if step.id == "edit.undo" || step.id == "edit.redo" { return true }
+    }
+    false
+}
+
+priv fn run_step(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, step: Step, history: bool,
+    mut waiting: photobleed.engine.AdjustRun) -> str fails { Problem, photobleed.engine.EditError } {
+    if !history {
+        if (try std.text.strip_prefix(step.id, "image.adjustments.")) is .Ok(key) {
+            ed.adjust_in_run(adjustment(key, step.params)?, mut waiting)?
+            return "null"
+        }
+    }
+    ed.finish_run(mut waiting)
+    dispatch(mut ed, mut clipboard, step.id, step.params)?
+}
+
+fn execute(move doc: photobleed.engine.Document, steps: Vec<Step>, emit: bool) -> photobleed.engine.Document
+    needs { std.sys.Stdio } fails { Problem } {
+    let ed = photobleed.engine.Editor.new(move doc)
+    let registry = commands()
+    let history = uses_history(steps)
+    let clipboard: Option<photobleed.engine.Clip> = .None
+    let waiting = photobleed.engine.AdjustRun.new()
+    for step in steps {
+        validate(step, registry)?
+        let id = step.id.clone()
+        let result = try { run_step(mut ed, mut clipboard, step, history, mut waiting)? } catch {
+            Problem.Invalid(reason) | Problem.Usage(reason) => fail .Invalid("$id: $reason")
+            e => fail .Invalid("$id: ${e.message()}")
+        }
+        // A step has finished its transaction. The batch and run paths return
+        // only the document, so nothing can inspect history after the last step.
+        if !history { ed.clear_history() }
+        if emit {
+            let quoted = std.json.encode(id)
+            line("{\"command\":$quoted,\"result\":$result}")?
+        }
+    }
+    ed.finish_run(mut waiting)
+    move ed.doc
+}
+
+fn open_input(path: str, output: str, ext: str) -> photobleed.engine.Document
+    needs { photobleed.formats.IO, std.sys.Stdio } fails { Problem, photobleed.formats.Error } {
+    let loaded = photobleed.formats.open_with_warnings(path)?
+    for reason in loaded.dropped { std.sys.Stdio.eprintln("Warning: $path: $reason") }
+    if output != "" && same_file(path, output) {
+        if loaded.dropped.len() > 0 || loaded.interchange || loaded.native && ext != "pbleed" {
+            fail Problem.Invalid("Choose another output file to preserve the original document.")
+        }
+        if !loaded.native { std.sys.Stdio.eprintln("Warning: replacing the original omits image metadata.") }
+    }
+    move loaded.doc
+}
+
+fn write_output(doc: photobleed.engine.Document, path: str, ext: str, quality: i32)
+    needs { photobleed.formats.IO, std.sys.Stdio } fails { photobleed.formats.Error } {
+    if ext != "pbleed" && photobleed.formats.editable(ext) {
+        std.sys.Stdio.eprintln("Warning: .$ext may omit metadata or layer properties. Save .pbleed for full editing.")
+    } else if ext != "pbleed" && (doc.layers.len() > 1 || doc.selection.is_some()) {
+        std.sys.Stdio.eprintln("Warning: .$ext exports only the visible composite.")
+    }
+    photobleed.formats.export_as(doc, path, ext, quality)?
+}
+
+priv fn process(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.IO, std.sys.Stdio } fails { Problem, photobleed.formats.Error } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        help()?
+        return 0
+    }
+    if args[0] == "commands" { list(args)?; return 0 }
+    if args[0] == "serve" { return serve(args)? }
+    if args[0] == "batch" { return batch(args)? }
+    let plan = parse(args)?
+    if !plan.in_place && plan.input != "" && plan.output != "" && same_file(plan.input, plan.output) {
+        fail Problem.Invalid("Output would replace an input. Use --in-place to allow this.")
+    }
+    let doc = if plan.fresh is .Some(p) {
+        check_keys("--new", p, "name width height mode depth resolution background backgroundColor")?
+        new_document(p)?
+    } else {
+        open_input(plan.input, plan.output, plan.format)?
+    }
+    if plan.action == "info" {
+        line(inspect(doc))?
+        return 0
+    }
+    let edited = execute(move doc, plan.steps, true)?
+    if plan.output != "" { write_output(edited, plan.output, plan.format, plan.quality)? }
+    0
+}
+
+/// Arguments start with the subcommand. No display connection is required.
+pub fn run(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.IO, std.sys.Stdio } {
+    try { process(args)? } catch {
+        Problem.Usage(why) => { std.sys.Stdio.eprintln("photobleed: $why"); 2 }
+        Problem.Invalid(why) => { std.sys.Stdio.eprintln("photobleed: $why"); 1 }
+        e => { std.sys.Stdio.eprintln(photobleed.formats.describe(e)); 1 }
+    }
+}

@@ -1,0 +1,153 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Based on apps/photocraft-cli/tests/it/cli.rs.
+namespace photobleed.cli
+
+test "PhotoCraft run selects, fills, undoes, redoes and round trips an editable project" {
+    provide { std.sys.Host, photobleed.formats.Codec } {
+        let options = parse(["run", "--new", "{\"width\":8,\"height\":6,\"background\":\"#284578\"}",
+            "--cmd", "layer.new.layer", "--params", "{\"name\":\"Warm rectangle\",\"opacity\":0.65,\"mode\":\"Screen\"}",
+            "--cmd", "select.rect", "--params", "{\"x\":2,\"y\":1,\"width\":4,\"height\":3}",
+            "--cmd", "edit.fill", "--params", "{\"color\":\"#ff513c\"}", "--cmd", "edit.undo",
+            "--cmd", "edit.redo", "--cmd", "select.deselect", "--out", "two.pbleed"])?
+        let spec = options.fresh ?? fail Problem.Invalid("expected --new")
+        let doc = execute(move new_document(spec)?, options.steps, false)?
+        let raw = photobleed.formats.encode_bytes(doc, options.format, options.quality)?
+        let loaded = photobleed.formats.decode_bytes(raw, options.output)?
+        assert loaded.native && !loaded.interchange && loaded.dropped.len() == 0
+        let image = loaded.doc.composite()
+        assert image.get(0, 0) == rgba("#284578")?
+        assert image.get(2, 1).r == 180 && image.get(6, 1) == rgba("#284578")?
+        assert loaded.doc.selection.is_none() && loaded.doc.active == 2
+        assert loaded.doc.layers[1].name == "Warm rectangle" && loaded.doc.layers[1].blend == .Screen
+    }
+}
+
+test "PhotoCraft stroke and inspect keep layer order in a pcraft bundle" {
+    provide { std.sys.Host, photobleed.formats.Codec } {
+        let doc = new_document(object("{\"width\":40,\"height\":30,\"name\":\"Run\"}")?)?
+        let steps = parse(["run", "in", "--cmd", "layer.new.layer", "--params", "{\"name\":\"Ink\"}", "--cmd", "paint.stroke",
+            "--params", "{\"points\":[[2,2,1],[30,20,1]],\"size\":5,\"color\":\"#00ff00\"}", "--cmd", "document.inspect"])?
+        let result = execute(move doc, steps.steps, false)?
+        let bytes = photobleed.formats.encode_bytes(result, "pcraft", 0)?
+        let reopened = photobleed.formats.decode_bytes(bytes, "Run.pcraft")?
+        let info = object(inspect(reopened.doc))?
+        let layers = info.get("layers")?
+        assert reopened.interchange && reopened.doc.name == "Run.pcraft"
+        assert layers.at(0)?.get("name")?.as_str() == .Some("Ink")
+        assert layers.at(1)?.get("name")?.as_str() == .Some("Background")
+        assert reopened.doc.composite().get(2, 2).g == 255 && reopened.doc.composite().get(2, 2).r == 0
+    }
+}
+
+test "Batch runs a named action, rejects unsafe names and stops on an invalid command" {
+    provide { std.sys.Host } {
+        let root = object("{\"actions\":[{\"name\":\"Small\",\"steps\":[[\"image.imageSize\",{\"width\":12}],\"image.adjustments.invert\"]}]}")?
+        let steps = actions(root, "Small")?
+        assert (try actions(root, "Missing")).is_err()
+        let b = batch_options(["batch", "--in", "in", "--out", "out", "--actions", "a.json", "--naming", "{name}-{serial:2}.{ext}"])?
+        assert batch_target(b, "in/sample.name.jpg", "png", 1)? == std.path.join("out", "sample.name-02.png")
+        b.naming = "../bad.png"
+        assert (try batch_target(b, "a.jpg", "png", 0)).is_err()
+        let doc = new_document(object("{\"width\":24,\"height\":20}")?)?
+        let result = execute(move doc, steps, false)?
+        assert result.width == 12 && result.height == 10 && result.composite().get(3, 5) == rgba("black")?
+        let invalid = parse(["run", "file", "--cmd", "bad.command", "--cmd", "document.inspect"])?
+        assert (try execute(move result, invalid.steps, false)).is_err()
+    }
+}
+
+test "Undo and rollback cover layer creation and all of its properties" {
+    let ed = photobleed.engine.Editor.new(move new_document(object("{\"width\":24,\"height\":24}")?)?)
+    let clip: Option<photobleed.engine.Clip> = .None
+    let props = object("{\"name\":\"new\",\"opacity\":0.65,\"mode\":\"Screen\"}")?
+    let _ = dispatch(mut ed, mut clip, "layer.new.layer", props)?
+    assert ed.history_position() == 1
+    let _ = dispatch(mut ed, mut clip, "edit.undo", object("{}")?)?
+    assert ed.doc.layers.len() == 1 && ed.doc.layers[0].name == "Background" && ed.doc.active == 1
+    let bad = object("{\"name\":\"bad\",\"opacity\":0.65,\"mode\":\"Not a blend mode\"}")?
+    let rejected: Option<str> = try dispatch(mut ed, mut clip, "layer.new.layer", bad)
+    assert rejected.is_none()
+    assert ed.doc.layers.len() == 1 && ed.history_position() == 0 && ed.can_redo()
+    let _ = dispatch(mut ed, mut clip, "edit.redo", object("{}")?)?
+    assert ed.doc.layers.len() == 2 && ed.doc.layers[1].name == "new"
+    assert ed.doc.layers[1].opacity == 0.65 && ed.doc.layers[1].blend == .Screen
+}
+
+test "Grouping and arranging respect layer order and undo" {
+    let ed = photobleed.engine.Editor.new(move new_document(object("{\"width\":8,\"height\":5}")?)?)
+    let clip: Option<photobleed.engine.Clip> = .None
+    let empty = object("{}")?
+    let _ = dispatch(mut ed, mut clip, "layer.new.layer", object("{\"name\":\"A\"}")?)?
+    let _ = dispatch(mut ed, mut clip, "layer.new.layer", object("{\"name\":\"B\"}")?)?
+    let _ = dispatch(mut ed, mut clip, "layer.arrange.sendBackward", empty)?
+    assert ed.doc.layers[1].name == "B" && ed.doc.layers[2].name == "A"
+    let _ = dispatch(mut ed, mut clip, "layer.groupLayers", empty)?
+    assert ed.doc.layers[2].is_group() && ed.doc.layers[1].parent == ed.doc.layers[2].id
+    let _ = dispatch(mut ed, mut clip, "layer.ungroupLayers", empty)?
+    assert ed.doc.layers.len() == 3 && ed.doc.layers[1].name == "B" && ed.doc.layers[1].parent == 0
+    let _ = dispatch(mut ed, mut clip, "edit.undo", empty)?
+    assert ed.doc.layers.len() == 4 && ed.doc.layers[2].is_group()
+    let _ = dispatch(mut ed, mut clip, "image.imageSize", object("{\"resolution\":144,\"resample\":\"none\"}")?)?
+    assert ed.doc.dpi == 144.0
+    let _ = dispatch(mut ed, mut clip, "edit.undo", empty)?
+    assert ed.doc.dpi == 72.0
+}
+
+test "Reveal All and Hide All replace the mask without clearing the selection" {
+    let ed = photobleed.engine.Editor.new(move new_document(object("{\"width\":10,\"height\":10}")?)?)
+    let clip: Option<photobleed.engine.Clip> = .None
+    let layer = ed.add_layer("Color")?
+    let empty = object("{}")?
+    let rect = object("{\"x\":3,\"y\":4,\"width\":2,\"height\":3}")?
+    let _ = dispatch(mut ed, mut clip, "select.rect", rect)?
+    let _ = dispatch(mut ed, mut clip, "layer.layerMask.revealAll", empty)?
+    assert ed.doc.selection is .Some(s) && s.get(3, 5) == 255 && s.get(0, 0) == 0
+    assert ed.doc.layers[1].mask is .Some(m) && m.get(0, 0) == 255 && m.outside == 255
+    let _ = dispatch(mut ed, mut clip, "edit.fill", object("{\"color\":\"#ff0000\"}")?)?
+    let red = rgba("#ff0000")?
+    let white = rgba("white")?
+    let im = ed.doc.composite()
+    assert im.get(3, 5) == red && im.get(0, 0) == white
+    ed.set_mask_enabled(layer, false)?
+    let _ = dispatch(mut ed, mut clip, "layer.layerMask.hideAll", empty)?
+    assert ed.doc.layers[1].mask_enabled && ed.doc.composite().get(3, 5) == white
+    assert ed.doc.selection is .Some(s) && s.get(3, 5) == 255 && s.get(0, 0) == 0
+    let _ = dispatch(mut ed, mut clip, "layer.layerMask.revealAll", empty)?
+    assert ed.doc.composite().get(3, 5) == red
+    ed.undo()?
+    assert ed.doc.composite().get(3, 5) == white
+    ed.undo()?
+    assert !ed.doc.layers[1].mask_enabled && ed.doc.composite().get(3, 5) == red
+    assert ed.doc.selection is .Some(s) && s.get(3, 5) == 255 && s.get(0, 0) == 0
+}
+
+test "run keeps adjustment history if any command can undo or redo" {
+    provide { std.sys.Host } {
+        let spec = object("{\"width\":15,\"height\":3,\"background\":\"#284578\"}")?
+        let direct = parse(["run", "in", "--cmd", "image.adjustments.invert"])?
+        let undo = parse(["run", "in", "--cmd", "image.adjustments.invert", "--cmd", "edit.undo"])?
+        let redo = parse(["run", "in", "--cmd", "image.adjustments.invert", "--cmd", "edit.undo", "--cmd", "edit.redo"])?
+        assert !uses_history(direct.steps) && uses_history(undo.steps) && uses_history(redo.steps)
+        let a = execute(move new_document(spec)?, direct.steps, false)?
+        let b = execute(move new_document(spec)?, undo.steps, false)?
+        let c = execute(move new_document(spec)?, redo.steps, false)?
+        assert a.layers[0].image.pixels == c.layers[0].image.pixels
+        assert a.layers[0].image.get(14, 2) == rgba("#d7ba87")?
+        assert b.layers[0].image.get(14, 2) == rgba("#284578")?
+    }
+}
+
+test "batch applies in-place adjustments only to valid unlocked targets" {
+    provide { std.sys.Host } {
+        let spec = object("{\"width\":18,\"height\":5,\"background\":\"#284578\"}")?
+        let selected = parse(["run", "in", "--cmd", "select.rect", "--params", "{\"x\":1,\"y\":1,\"width\":3,\"height\":2}", "--cmd", "image.adjustments.invert"])?
+        let changed = execute(move new_document(spec)?, selected.steps, false)?
+        assert changed.layers[0].image.get(1, 1) == rgba("#d7ba87")?
+        assert changed.layers[0].image.get(4, 1) == rgba("#284578")?
+        let doc = new_document(spec)?
+        doc.layers[0].locked = true
+        let direct = parse(["run", "in", "--cmd", "image.adjustments.invert"])?
+        assert (try execute(move doc, direct.steps, false)).is_err()
+    }
+}

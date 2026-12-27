@@ -1,0 +1,518 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Kernel: work on pixel rows, eight values at a time.
+// Every channel sees the operations of the plain loops in the same order, so results are the same to the bit.
+// Test: src/engine/rows_tests.blood
+namespace photobleed.engine
+
+@inline(always)
+priv fn floats_of(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.f32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn bits_of(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Channel `c` of eight RGBA pixels as `unit` gives it. The bits 0x4b0000vv are the float 2^23 + vv.
+@inline(always)
+priv fn channel(v: simd<u8, 32>, c: u8) -> simd<f32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.swizzle(v, std.simd.u8x32.from_array([
+        c, 255, 255, 255, c + 4, 255, 255, 255, c + 8, 255, 255, 255, c + 12, 255, 255, 255,
+        c, 255, 255, 255, c + 4, 255, 255, 255, c + 8, 255, 255, 255, c + 12, 255, 255, 255,
+    ])), mut t, 0)
+    let whole = std.simd.u32x8.load(t, 0) | std.simd.u32x8.splat(0x4b000000)
+    (floats_of(whole) - std.simd.f32x8.splat(8388608.0)) / std.simd.f32x8.splat(255.0)
+}
+
+/// `to_byte` of eight values, in the low byte of each lane; the other bytes hold the exponent of 2^23.
+@inline(always)
+priv fn bytes_of(v: simd<f32, 8>) -> simd<u32, 8> {
+    let big = std.simd.f32x8.splat(8388608.0)
+    let t = std.simd.f32x8.clamp(v, 0.0, 1.0) * std.simd.f32x8.splat(255.0) + std.simd.f32x8.splat(0.5)
+    // The sum rounds to the nearest whole number; one too many is taken back.
+    let near = t + big
+    let over = (near - big) > t
+    bits_of(near - std.simd.f32x8.select(over, std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(0.0)))
+}
+
+/// Premultiplied colour of the RGBA bytes `from` in four planes `plane` apart, from `at` on in each.
+/// Whole groups of eight are written: `to` needs room for them. True when every pixel is opaque.
+priv fn split_row(from: [u8], mut to: [f32], at: u64, plane: u64) -> bool {
+    let all = std.simd.u8x32.splat(255)
+    let n = from.len() / 4
+    let x: u64 = 0
+    while x < n {
+        let v = if x + 8 <= n { std.simd.u8x32.load(from, x * 4) } else { std.simd.u8x32.load_tail(from, x * 4, 255) }
+        all = all & v
+        let a = channel(v, 3)
+        std.simd.f32x8.store_slice(channel(v, 0) * a, mut to, at + x)
+        std.simd.f32x8.store_slice(channel(v, 1) * a, mut to, at + plane + x)
+        std.simd.f32x8.store_slice(channel(v, 2) * a, mut to, at + 2 * plane + x)
+        std.simd.f32x8.store_slice(a, mut to, at + 3 * plane + x)
+        x = x + 8
+    }
+    let last = std.simd.u8x32.to_array(all)
+    for i in 0..8u64 { if last[i * 4 + 3] != 255 { return false } }
+    true
+}
+
+/// Straight RGBA bytes of premultiplied planes `plane` long.
+priv fn join_row(from: [f32], plane: u64, mut to: [u8]) {
+    let n = to.len() / 4
+    let zero = std.simd.f32x8.splat(0.0)
+    let low = std.simd.u32x8.splat(255)
+    let x: u64 = 0
+    while x < n {
+        let a = std.simd.f32x8.load_slice(from, 3 * plane + x)
+        let none = a <= std.simd.f32x8.splat(0.0000001)
+        let r = bytes_of(std.simd.f32x8.select(none, zero, std.simd.f32x8.load_slice(from, x) / a)) & low
+        let g = bytes_of(std.simd.f32x8.select(none, zero, std.simd.f32x8.load_slice(from, plane + x) / a)) & low
+        let b = bytes_of(std.simd.f32x8.select(none, zero, std.simd.f32x8.load_slice(from, 2 * plane + x) / a)) & low
+        let k = bytes_of(std.simd.f32x8.select(none, zero, a)) & low
+        let v = r | (g << std.simd.u32x8.splat(8)) | (b << std.simd.u32x8.splat(16)) | (k << std.simd.u32x8.splat(24))
+        if x + 8 <= n { std.simd.u32x8.store(v, mut to, x * 4) } else {
+            let t: [u8; 32] = [0u8; 32]
+            std.simd.u32x8.store(v, mut t, 0)
+            for i in 0..(n - x) * 4 { to[x * 4 + i] = t[i] }
+        }
+        x = x + 8
+    }
+}
+
+/// Each value of `to` is the kernel's sum over `line` from its own place on.
+priv fn slide(line: [f32], kernel: [f32], mut to: [f32]) {
+    let n = to.len()
+    let taps = kernel.len()
+    let x: u64 = 0
+    while x + 32 <= n {
+        let from = line[x..x + 32 + taps]
+        let a = std.simd.f32x8.splat(0.0)
+        let b = a
+        let c = a
+        let d = a
+        for k in 0..taps {
+            let v = std.simd.f32x8.splat(kernel[k])
+            a = a + std.simd.f32x8.load_slice(from, k) * v
+            b = b + std.simd.f32x8.load_slice(from, k + 8) * v
+            c = c + std.simd.f32x8.load_slice(from, k + 16) * v
+            d = d + std.simd.f32x8.load_slice(from, k + 24) * v
+        }
+        std.simd.f32x8.store_slice(a, mut to, x)
+        std.simd.f32x8.store_slice(b, mut to, x + 8)
+        std.simd.f32x8.store_slice(c, mut to, x + 16)
+        std.simd.f32x8.store_slice(d, mut to, x + 24)
+        x = x + 32
+    }
+    while x + 8 <= n {
+        let a = std.simd.f32x8.splat(0.0)
+        for k in 0..taps { a = a + std.simd.f32x8.load_slice(line, x + k) * std.simd.f32x8.splat(kernel[k]) }
+        std.simd.f32x8.store_slice(a, mut to, x)
+        x = x + 8
+    }
+}
+
+/// The weighted sum of the rows that start at `starts` in `rows`. A row's length is a multiple of 8.
+priv fn stack(rows: [f32], starts: [u64], weights: [f32], mut to: [f32]) {
+    let n = to.len()
+    let taps = std.num.min(starts.len(), weights.len())
+    let x: u64 = 0
+    while x + 32 <= n {
+        let a = std.simd.f32x8.splat(0.0)
+        let b = a
+        let c = a
+        let d = a
+        for k in 0..taps {
+            let v = std.simd.f32x8.splat(weights[k])
+            let from = rows[starts[k] + x..starts[k] + x + 32]
+            a = a + std.simd.f32x8.load_slice(from, 0) * v
+            b = b + std.simd.f32x8.load_slice(from, 8) * v
+            c = c + std.simd.f32x8.load_slice(from, 16) * v
+            d = d + std.simd.f32x8.load_slice(from, 24) * v
+        }
+        std.simd.f32x8.store_slice(a, mut to, x)
+        std.simd.f32x8.store_slice(b, mut to, x + 8)
+        std.simd.f32x8.store_slice(c, mut to, x + 16)
+        std.simd.f32x8.store_slice(d, mut to, x + 24)
+        x = x + 32
+    }
+    while x + 8 <= n {
+        let a = std.simd.f32x8.splat(0.0)
+        for k in 0..taps { a = a + std.simd.f32x8.load_slice(rows, starts[k] + x) * std.simd.f32x8.splat(weights[k]) }
+        std.simd.f32x8.store_slice(a, mut to, x)
+        x = x + 8
+    }
+}
+
+/// Blurs the rows first..first + count of an area `w` by `h` whose edges repeat, holding only as many rows
+/// as the kernel is long. `fill(y, line, at, plane)` puts the premultiplied planes of row `y` in `line`, with
+/// room for groups of eight, and says whether the row is opaque. `done(y, planes, plane)` gets each result.
+priv fn blur_rows(w: u64, h: u64, first: u64, count: u64, kernel: Vec<f32>, fill: |u64, mut [f32], u64, u64| -> bool from {}, done: |u64, [f32], u64| -> () from {}) {
+    let taps = kernel.len()
+    let reach = taps / 2
+    let wide = (w + 7) / 8 * 8
+    let plane = wide + 2 * reach + 8
+    let line = Vec.filled<f32>(4 * plane, 0.0)
+    let rows = Vec.filled<f32>(taps * 4 * wide, 0.0)
+    let clear = Vec.filled<bool>(taps, false)
+    let starts = Vec.filled<u64>(taps, 0)
+    let out = Vec.filled<f32>(4 * wide, 0.0)
+    // What the blur makes of an opaque alpha, summed as the pixels would be.
+    let across: f32 = 0.0
+    for k in kernel { across = across + k }
+    let solid: f32 = 0.0
+    for k in kernel { solid = solid + across * k }
+    let next = first - std.num.min(reach, first)
+    for y in first..first + count {
+        while next <= std.num.min(y + reach, h - 1) {
+            let opaque = fill(next, mut line[0..line.len()], reach, plane)
+            let slot = next % taps
+            clear[slot] = !opaque
+            for c in 0..4u64 {
+                let at = (slot * 4 + c) * wide
+                if c == 3 && opaque {
+                    for i in at..at + wide { rows[i] = across }
+                    continue
+                }
+                let edge = c * plane
+                for i in 0..reach { line[edge + i] = line[edge + reach] }
+                for i in edge + reach + w..edge + plane { line[i] = line[edge + reach + w - 1] }
+                slide(line[edge..edge + plane], kernel.view_of(), mut rows[at..at + wide])
+            }
+            next = next + 1
+        }
+        let some = false
+        for k in 0..taps {
+            let at = std.num.min(std.num.max(y + k, reach) - reach, h - 1)
+            starts[k] = at % taps * 4 * wide
+            some = some || clear[at % taps]
+        }
+        if some { stack(rows.view_of(), starts.view_of(), kernel.view_of(), mut out[0..4 * wide]) } else {
+            stack(rows.view_of(), starts.view_of(), kernel.view_of(), mut out[0..3 * wide])
+            for i in 3 * wide..4 * wide { out[i] = solid }
+        }
+        done(y, out.view_of(), wide)
+    }
+}
+
+/// Puts row `y` of the document area `area` in premultiplied planes: the image at (x, y), clear around it.
+priv fn split_area_row(im: Image, left: i32, top: i32, area: Rect, y: i32, mut to: [f32], at: u64, plane: u64) -> bool {
+    let part = Rect.new(area.x, area.y + y, area.w, 1).intersect(Rect.new(left, top, im.width, im.height))
+    let whole = part.w == area.w
+    if !whole { for c in 0..4u64 { for i in 0..area.w.to_u64() { to[at + c * plane + i] = 0.0 } } }
+    if part.is_empty() { return false }
+    let from = ((area.y + y - top).to_u64() * im.width.to_u64() + (part.x - left).to_u64()) * 4
+    let bytes: [u8] = im.pixels[from..from + part.w.to_u64() * 4]
+    let skip = (part.x - area.x).to_u64()
+    if part.w % 8 == 0 || part.x + part.w == area.x + area.w { return split_row(bytes, mut to, at + skip, plane) && whole }
+    // Groups of eight would run into the clear pixels on the right.
+    for i in 0..part.w.to_u64() {
+        let a = unit(bytes[i * 4 + 3])
+        for c in 0..3u64 { to[at + c * plane + skip + i] = unit(bytes[i * 4 + c]) * a }
+        to[at + 3 * plane + skip + i] = a
+    }
+    false
+}
+
+/// Convolves the document area `work`, whose edges repeat, of the image at (left, top), and writes the part
+/// `out` of the result to `to`, which lies at (x, y) and covers `out`.
+priv fn convolve_area(im: Image, left: i32, top: i32, work: Rect, out: Rect, kernel: Vec<f32>, mut to: Image, x: i32, y: i32) {
+    let stride = to.width.to_u64() * 4
+    let first = (out.y - y).to_u64()
+    let skip = (out.x - work.x).to_u64()
+    let at = (out.x - x).to_u64() * 4
+    let wide = out.w.to_u64() * 4
+    let from = (out.y - work.y).to_u64()
+    blur_rows(work.w.to_u64(), work.h.to_u64(), from, out.h.to_u64(), kernel,
+        |row: u64, mut line: [f32], i: u64, plane: u64| -> bool { split_area_row(im, left, top, work, row.to_i32(), mut line, i, plane) },
+        |row: u64, planes: [f32], plane: u64| -> () {
+            let i = (first + row - from) * stride + at
+            if skip == 0 { join_row(planes, plane, mut to.pixels[i..i + wide]) } else { join_row_from(planes, plane, skip, mut to.pixels[i..i + wide]) }
+        })
+}
+
+/// [join_row] from pixel `skip` on. Groups of eight stay inside each plane as long as they can.
+priv fn join_row_from(from: [f32], plane: u64, skip: u64, mut to: [u8]) {
+    let n = to.len() / 4
+    let wide = (n + 7) / 8 * 8
+    let part = Vec.with_capacity<f32>(4 * wide)
+    for c in 0..4u64 { for i in 0..wide { part.push(if i < n { from[c * plane + skip + i] } else { 0.0 }) } }
+    join_row(part.view_of(), wide, mut to)
+}
+
+/// Convolves the rows and columns of premultiplied pixels in memory, whose edges repeat.
+priv fn convolve(mut buf: Vec<Px>, w: i32, h: i32, kernel: Vec<f32>) {
+    if kernel.len() < 2 || w <= 0 || h <= 0 { return }
+    let from = std.mem.replace(mut buf, Vec.filled<Px>(buf.len(), Px.clear()))
+    let wide = w.to_u64()
+    blur_rows(wide, h.to_u64(), 0, h.to_u64(), kernel,
+        |y: u64, mut line: [f32], at: u64, plane: u64| -> bool {
+            for x in 0..wide {
+                let p = from[y * wide + x]
+                line[at + x] = p.r
+                line[at + plane + x] = p.g
+                line[at + 2 * plane + x] = p.b
+                line[at + 3 * plane + x] = p.a
+            }
+            false
+        },
+        |y: u64, planes: [f32], plane: u64| -> () {
+            for x in 0..wide {
+                buf[y * wide + x] = Px { r: planes[x], g: planes[plane + x], b: planes[2 * plane + x], a: planes[3 * plane + x] }
+            }
+        })
+}
+
+// ---- rows of whole pixels ----
+
+/// `unit` of every byte.
+priv const UNITS: [f32; 256] = units()
+
+priv fn units() -> [f32; 256] {
+    let t: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 { t[i] = i.to_f32() / 255.0 }
+    t
+}
+
+/// Premultiplied colour of RGBA bytes, four values a pixel.
+priv fn pixels_in(from: [u8], mut to: [f32]) {
+    for i in 0..std.num.min(from.len(), to.len()) / 4 {
+        let c = from[i * 4..i * 4 + 4]
+        let a = UNITS[c[3].to_u64()]
+        let v = std.simd.f32x4.from_array([UNITS[c[0].to_u64()], UNITS[c[1].to_u64()], UNITS[c[2].to_u64()], 1.0])
+        std.simd.f32x4.store_slice(v * std.simd.f32x4.splat(a), mut to, i * 4)
+    }
+}
+
+/// [settle] of one pixel.
+@inline(always)
+priv fn settled(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3).clamp(0.0, 1.0))
+    std.simd.f32x4.min(std.simd.f32x4.max(v, std.simd.f32x4.splat(0.0)), a)
+}
+
+/// Straight RGBA bytes of premultiplied pixels, settled first if so wished.
+priv fn pixels_out(from: [f32], settle_first: bool, mut to: [u8]) {
+    let last = std.simd.boolx4.from_array([false, false, false, true])
+    let big = std.simd.f32x4.splat(8388608.0)
+    for i in 0..std.num.min(from.len(), to.len()) / 4 {
+        let v = std.simd.f32x4.load_slice(from, i * 4)
+        if settle_first { v = settled(v) }
+        let a = std.simd.f32x4.lane(v, 3)
+        if a <= 0.0000001 { std.bytes.store_u32_le_slice(mut to, i * 4, 0); continue }
+        let k = std.simd.f32x4.splat(a)
+        let s = std.simd.f32x4.select(last, v, v / k)
+        let t = std.simd.f32x4.clamp(s, 0.0, 1.0) * std.simd.f32x4.splat(255.0) + std.simd.f32x4.splat(0.5)
+        let near = t + big
+        let whole = near - std.simd.f32x4.select((near - big) > t, std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(0.0))
+        let b: [u8; 16] = [0u8; 16]
+        std.simd.f32x4.store(whole, mut b, 0)
+        std.bytes.store_u32_le_slice(mut to, i * 4, b[0].to_u32() | (b[4].to_u32() << 8) | (b[8].to_u32() << 16) | (b[12].to_u32() << 24))
+    }
+}
+
+// ---- turning and mirroring ----
+
+/// The image turned clockwise by `q` quarters, 1 or 3.
+priv fn quarter_turned(im: Image, q: i32) -> Image {
+    let out = Image.new(im.height, im.width)
+    let w = im.width.to_u64()
+    let h = im.height.to_u64()
+    let from: [u8] = im.pixels.view_of()
+    // Eight source rows at a time make eight pixels of every row.
+        let x: u64 = 0
+    while x < h {
+        let n = std.num.min(h - x, 8)
+        for y in 0..w {
+            let column = if q == 1 { y } else { w - 1 - y }
+            let to = (y * h + x) * 4
+            if n == 8 {
+                let a = if q == 1 { ((h - 1 - x) * w + column) * 4 } else { (x * w + column) * 4 }
+                let v = if q == 1 { column_up(from, a, w * 4) } else { column_down(from, a, w * 4) }
+                std.simd.u32x8.store(v, mut out.pixels[0..out.pixels.len()], to)
+                continue
+            }
+            for i in 0..n {
+                let row = if q == 1 { h - 1 - x - i } else { x + i }
+                std.bytes.store_u32_le_slice(mut out.pixels[0..out.pixels.len()], to + i * 4, std.bytes.load_u32_le(from, (row * w + column) * 4))
+            }
+        }
+        x = x + n
+    }
+    out
+}
+
+@inline(always)
+priv fn column_down(from: [u8], a: u64, stride: u64) -> simd<u32, 8> {
+    let c = from[a..a + 7 * stride + 4]
+    std.simd.u32x8.from_array([
+        std.bytes.load_u32_le(c, 0), std.bytes.load_u32_le(c, stride), std.bytes.load_u32_le(c, 2 * stride), std.bytes.load_u32_le(c, 3 * stride),
+        std.bytes.load_u32_le(c, 4 * stride), std.bytes.load_u32_le(c, 5 * stride), std.bytes.load_u32_le(c, 6 * stride), std.bytes.load_u32_le(c, 7 * stride),
+    ])
+}
+
+@inline(always)
+priv fn column_up(from: [u8], a: u64, stride: u64) -> simd<u32, 8> {
+    let c = from[a - 7 * stride..a + 4]
+    std.simd.u32x8.from_array([
+        std.bytes.load_u32_le(c, 7 * stride), std.bytes.load_u32_le(c, 6 * stride), std.bytes.load_u32_le(c, 5 * stride), std.bytes.load_u32_le(c, 4 * stride),
+        std.bytes.load_u32_le(c, 3 * stride), std.bytes.load_u32_le(c, 2 * stride), std.bytes.load_u32_le(c, stride), std.bytes.load_u32_le(c, 0),
+    ])
+}
+
+/// The image with its rows, its columns or both in the opposite order.
+priv fn mirrored(im: Image, across: bool, down: bool) -> Image {
+    let out = Image.new(im.width, im.height)
+    let stride = im.width.to_u64() * 4
+    let h = im.height.to_u64()
+    let from: [u8] = im.pixels.view_of()
+    for y in 0..h {
+        let row = if down { h - 1 - y } else { y }
+        let line = from[row * stride..(row + 1) * stride]
+        if across { back_to_front(line, mut out.pixels[y * stride..(y + 1) * stride]) } else { let _ = std.slice.copy_from(mut out.pixels[y * stride..(y + 1) * stride], line) }
+    }
+    out
+}
+
+priv fn back_to_front(from: [u8], mut to: [u8]) {
+    let order = std.simd.u8x16.from_array([12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3])
+    let n = from.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(from, n - 16 - i), order), mut to, i)
+        i = i + 16
+    }
+    while i < n {
+        std.bytes.store_u32_le_slice(mut to, i, std.bytes.load_u32_le(from, n - 4 - i))
+        i = i + 4
+    }
+}
+
+// ---- scaling ----
+
+/// The filter weights of every output column, `taps` each. Column `x` reads pixels from starts[x] on.
+struct Columns { taps: u64, starts: Vec<u64>, weights: Vec<f32> }
+
+/// Weights outside 0..width of the image go: it is clear there.
+fn Columns.new(all: Vec<Taps>, left: i32, width: i32) -> Columns {
+    let most: u64 = 1
+    let spans: Vec<(u64, u64)> = []
+    for t in all {
+        let from = std.num.clamp(left - t.start, 0, t.weights.len().to_i32())
+        let to = std.num.clamp(left + width - t.start, from, t.weights.len().to_i32())
+        spans.push((from.to_u64(), to.to_u64()))
+        most = std.num.max(most, (to - from).to_u64())
+    }
+    let c = Columns { taps: most, starts: [], weights: Vec.filled<f32>(all.len() * most, 0.0) }
+    for x in 0..all.len() {
+        let t: view Taps = all[x]
+        let (from, to) = spans[x]
+        c.starts.push(if from == to { 0 } else { (t.start - left + from.to_i32()).to_u64() })
+        for k in from..to { c.weights[x * most + k - from] = t.weights[k] }
+    }
+    c
+}
+
+/// One source row in premultiplied values, with `taps` clear pixels after it, scaled along x.
+priv fn scale_across(line: [f32], c: Columns, mut to: [f32]) {
+    let taps = c.taps
+    let starts: [u64] = c.starts.view_of()
+    let weights: [f32] = c.weights.view_of()
+    if taps == 2 {
+        for x in 0..starts.len() {
+            let from = line[starts[x] * 4..starts[x] * 4 + 8]
+            let w = weights[x * 2..x * 2 + 2]
+            let v = std.simd.f32x4.load_slice(from, 0) * std.simd.f32x4.splat(w[0]) + std.simd.f32x4.load_slice(from, 4) * std.simd.f32x4.splat(w[1])
+            std.simd.f32x4.store_slice(settled(v), mut to, x * 4)
+        }
+        return
+    }
+    for x in 0..starts.len() {
+        let from = line[starts[x] * 4..(starts[x] + taps) * 4]
+        let w = weights[x * taps..(x + 1) * taps]
+        let sum = std.simd.f32x4.splat(0.0)
+        for k in 0..taps { sum = sum + std.simd.f32x4.load_slice(from, k * 4) * std.simd.f32x4.splat(w[k]) }
+        std.simd.f32x4.store_slice(settled(sum), mut to, x * 4)
+    }
+}
+
+/// Scales the image with the weights of the output columns and rows. The image's first row is row `top`.
+priv fn scale_rows(im: Image, top: i32, columns: Columns, lines: Vec<Taps>) -> Image {
+    let out = Image.new(columns.starts.len().to_i32(), lines.len().to_i32())
+    let wide = (columns.starts.len() * 4 + 7) / 8 * 8
+    let stride = columns.starts.len() * 4
+    let bytes = im.width.to_u64() * 4
+    let most: u64 = 1
+    for t in lines { most = std.num.max(most, t.weights.len()) }
+    let slots = std.num.min(most, ROW_CACHE)
+    let line = Vec.filled<f32>(bytes + columns.taps * 4, 0.0)
+    // Source rows already scaled along x, kept while the output rows need them.
+    let rows = Vec.filled<f32>(slots * wide, 0.0)
+    let held = Vec.filled<i32>(slots, -1)
+    let sum = Vec.filled<f32>(wide, 0.0)
+    let starts: Vec<u64> = []
+    let weights: Vec<f32> = []
+    for y in 0..lines.len() {
+        let t: view Taps = lines[y]
+        starts.clear()
+        weights.clear()
+        // Rows added up before those in `starts`: only filters longer than the cache have any.
+        let begun = false
+        let batch: i32 = 0
+        for k in 0..t.weights.len() {
+            let src = t.start + k.to_i32() - top
+            if src < 0 || src >= im.height || t.weights[k] == 0.0 { continue }
+            if !starts.is_empty() && src - batch >= slots.to_i32() {
+                pile(rows.view_of(), starts.view_of(), weights.view_of(), begun, mut sum[0..sum.len()])
+                begun = true
+                starts.clear()
+                weights.clear()
+            }
+            if starts.is_empty() { batch = src }
+            let slot = src.to_u64() % slots
+            if held[slot] != src {
+                pixels_in(im.pixels[src.to_u64() * bytes..(src.to_u64() + 1) * bytes], mut line[0..line.len()])
+                scale_across(line.view_of(), columns, mut rows[slot * wide..(slot + 1) * wide])
+                held[slot] = src
+            }
+            starts.push(slot * wide)
+            weights.push(t.weights[k])
+        }
+        pile(rows.view_of(), starts.view_of(), weights.view_of(), begun, mut sum[0..sum.len()])
+        pixels_out(sum[0..stride], true, mut out.pixels[y * stride..(y + 1) * stride])
+    }
+    out
+}
+
+/// [stack], added to what `sum` holds when `more`.
+priv fn pile(rows: [f32], starts: [u64], weights: [f32], more: bool, mut sum: [f32]) {
+    if !more { return stack(rows, starts, weights, mut sum) }
+    for k in 0..starts.len() {
+        let from = rows[starts[k]..starts[k] + sum.len()]
+        for i in 0..sum.len() { sum[i] = sum[i] + from[i] * weights[k] }
+    }
+}
+
+/// Copies the pixel each output column and row starts at. Clear pixels lose their colour, as in the other filters.
+priv fn pick_rows(im: Image, left: i32, top: i32, columns: Vec<Taps>, lines: Vec<Taps>) -> Image {
+    let out = Image.new(columns.len().to_i32(), lines.len().to_i32())
+    let stride = columns.len() * 4
+    for y in 0..lines.len() {
+        let row = lines[y].start - top
+        if row < 0 || row >= im.height { continue }
+        let line = im.pixels[row.to_u64() * im.width.to_u64() * 4..(row.to_u64() + 1) * im.width.to_u64() * 4]
+        for x in 0..columns.len() {
+            let c = columns[x].start - left
+            if c < 0 || c >= im.width { continue }
+            let v = std.bytes.load_u32_le(line, c.to_u64() * 4)
+            std.bytes.store_u32_le_slice(mut out.pixels[0..out.pixels.len()], y * stride + x * 4, if v >> 24 == 0 { 0 } else { v })
+        }
+    }
+    out
+}

@@ -1,0 +1,334 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// The loops of rows.blood must give the bytes of these plain ones, one pixel and one value at a time.
+namespace photobleed.engine
+
+priv fn plain_scale(im: Image, at: Rect, edge: Rect, sx: f64, sy: f64, to: Rect, method: Resample) -> Image {
+    let out = Image.new(to.w, to.h)
+    if to.is_empty() || at.is_empty() { return out }
+    let design = if sy != 1.0 { sy } else { sx }
+    let columns = [axis_taps(o, sx, design, method, edge.x, edge.x + edge.w - 1) for o in to.x..to.x + to.w]
+    // Source rows already scaled along x, kept while the output rows need them.
+    let rows: Vec<Vec<Px>> = []
+    let held: Vec<i32> = []
+    let sum = Vec.filled<Px>(to.w.to_u64(), Px.clear())
+    for y in 0..to.h {
+        let t = axis_taps(to.y + y, sy, design, method, edge.y, edge.y + edge.h - 1)
+        while rows.len() < std.num.min(t.weights.len(), ROW_CACHE) {
+            rows.push(Vec.filled<Px>(to.w.to_u64(), Px.clear()))
+            // Another size gives each row another place.
+            held = [-2000000000 for _ in 0..rows.len()]
+        }
+        for x in 0..sum.len() { sum[x] = Px.clear() }
+        for k in 0..t.weights.len() {
+            let src = t.start + k.to_i32()
+            if src < at.y || src >= at.y + at.h || t.weights[k] == 0.0 { continue }
+            let slot = (src - at.y).to_u64() % rows.len()
+            if held[slot] != src {
+                plain_row(im, src - at.y, at.x, columns, mut rows[slot])
+                held[slot] = src
+            }
+            for x in 0..sum.len() { sum[x] = add_px(sum[x], rows[slot][x], t.weights[k]) }
+        }
+        for x in 0..to.w { out.set(x, y, straight(settle(sum[x.to_u64()])).to_rgba()) }
+    }
+    out
+}
+
+priv fn plain_row(im: Image, row: i32, left: i32, columns: Vec<Taps>, mut out: Vec<Px>) {
+    let line = row.to_u64() * im.width.to_u64() * 4
+    for x in 0..columns.len() {
+        let t: view Taps = columns[x]
+        let sum = Px.clear()
+        for k in 0..t.weights.len() {
+            let sx = t.start + k.to_i32() - left
+            if sx < 0 || sx >= im.width { continue }
+            let i = line + sx.to_u64() * 4
+            let a = unit(im.pixels[i + 3])
+            let p = Px { r: unit(im.pixels[i]) * a, g: unit(im.pixels[i + 1]) * a, b: unit(im.pixels[i + 2]) * a, a: a }
+            sum = add_px(sum, p, t.weights[k])
+        }
+        out[x] = settle(sum)
+    }
+}
+
+/// Turned clockwise by a quarter, `turns` times.
+priv fn plain_turned(im: Image, turns: i32) -> Image {
+    let q = ((turns % 4) + 4) % 4
+    if q == 0 { return im.duplicate() }
+    let out = if q == 2 { Image.new(im.width, im.height) } else { Image.new(im.height, im.width) }
+    for y in 0..im.height {
+        for x in 0..im.width {
+            let c = im.get(x, y)
+            match q {
+                1 => out.set(im.height - 1 - y, x, c),
+                2 => out.set(im.width - 1 - x, im.height - 1 - y, c),
+                _ => out.set(y, im.width - 1 - x, c),
+            }
+        }
+    }
+    out
+}
+
+priv fn plain_flipped(im: Image, horizontal: bool) -> Image {
+    let out = Image.new(im.width, im.height)
+    for y in 0..im.height {
+        for x in 0..im.width {
+            let c = im.get(x, y)
+            if horizontal { out.set(im.width - 1 - x, y, c) } else { out.set(x, im.height - 1 - y, c) }
+        }
+    }
+    out
+}
+
+/// Convolves rows and columns with `kernel`.
+priv fn plain_convolve(mut buf: Vec<Px>, w: i32, h: i32, kernel: Vec<f32>) {
+    let reach = (kernel.len() / 2).to_i32()
+    if reach == 0 || w <= 0 || h <= 0 { return }
+    let line = Vec.filled<Px>(w.to_u64(), Px.clear())
+    for y in 0..h {
+        let row = y.to_u64() * w.to_u64()
+        for x in 0..w { line[x.to_u64()] = buf[row + x.to_u64()] }
+        for x in 0..w {
+            let sum = Px.clear()
+            for k in 0i32..2 * reach + 1 {
+                let sx = std.num.clamp(x + k - reach, 0, w - 1)
+                sum = add_px(sum, line[sx.to_u64()], kernel[k.to_u64()])
+            }
+            buf[row + x.to_u64()] = sum
+        }
+    }
+    let from = buf.slice(0, buf.len())
+    for y in 0..h {
+        let row = y.to_u64() * w.to_u64()
+        for x in 0..w.to_u64() { buf[row + x] = Px.clear() }
+        for k in 0i32..2 * reach + 1 {
+            let sy = std.num.clamp(y + k - reach, 0, h - 1).to_u64() * w.to_u64()
+            let v = kernel[k.to_u64()]
+            for x in 0..w.to_u64() { buf[row + x] = add_px(buf[row + x], from[sy + x], v) }
+        }
+    }
+}
+
+/// Mean over a square of 2·r + 1 pixels a side, by running sums.
+priv fn plain_box_pass(mut buf: Vec<Px>, w: i32, h: i32, r: i32) {
+    if r <= 0 || w <= 0 || h <= 0 { return }
+    let k = 1.0 / (2 * r + 1).to_f32()
+    let line = Vec.filled<Px>(w.to_u64(), Px.clear())
+    for y in 0..h {
+        let row = y.to_u64() * w.to_u64()
+        for x in 0..w { line[x.to_u64()] = buf[row + x.to_u64()] }
+        let sum = Px.clear()
+        for d in -r..r + 1 { sum = add_px(sum, line[std.num.clamp(d, 0, w - 1).to_u64()], 1.0) }
+        for x in 0..w {
+            buf[row + x.to_u64()] = add_px(Px.clear(), sum, k)
+            sum = add_px(sum, line[std.num.min(x + r + 1, w - 1).to_u64()], 1.0)
+            sum = add_px(sum, line[std.num.max(x - r, 0).to_u64()], -1.0)
+        }
+    }
+    let from = buf.slice(0, buf.len())
+    let wide = w.to_u64()
+    let sums = Vec.filled<Px>(wide, Px.clear())
+    for d in -r..r + 1 {
+        let row = std.num.clamp(d, 0, h - 1).to_u64() * wide
+        for x in 0..wide { sums[x] = add_px(sums[x], from[row + x], 1.0) }
+    }
+    for y in 0..h {
+        let row = y.to_u64() * wide
+        let come = std.num.min(y + r + 1, h - 1).to_u64() * wide
+        let go = std.num.max(y - r, 0).to_u64() * wide
+        for x in 0..wide {
+            buf[row + x] = add_px(Px.clear(), sums[x], k)
+            sums[x] = add_px(add_px(sums[x], from[come + x], 1.0), from[go + x], -1.0)
+        }
+    }
+}
+
+priv fn plain_box_passes(mut buf: Vec<Px>, w: i32, h: i32, boxes: Vec<i32>) { for b in boxes { plain_box_pass(mut buf, w, h, b / 2) } }
+
+/// The blur branch of `run_filter` and the band loop of Editor.filter as plain loops, without a selection.
+priv fn plain_filter(l: Layer, f: Filter, canvas: Rect) -> (Image, Rect) {
+    let content = l.image.content_bounds()
+    let shown = Rect.new(content.x + l.x, content.y + l.y, content.w, content.h)
+    let extent = canvas.union(shown)
+    let reach = f.reach()
+    let out = grown(shown, reach).intersect(extent)
+    let u = l.bounds().union(out)
+    let im = l.image.cropped(Rect.new(u.x - l.x, u.y - l.y, u.w, u.h))
+    let rows = std.num.max(2 * reach, 512)
+    let y = out.y
+    while y < out.y + out.h {
+        let band = Rect.new(out.x, y, out.w, std.num.min(rows, out.y + out.h - y))
+        let work = grown(band, reach).intersect(extent)
+        let buf = layer_pixels(l, work)
+        premultiply(mut buf)
+        match f {
+            .GaussianBlur { radius } => {
+                if radius > 4.0 { plain_box_passes(mut buf, work.w, work.h, boxes_for_gauss(radius)) } else { plain_convolve(mut buf, work.w, work.h, gaussian_blur_kernel(radius)) }
+            },
+            .BoxBlur { radius } => plain_box_pass(mut buf, work.w, work.h, radius),
+            _ => (),
+        }
+        unpremultiply(mut buf)
+        for yy in band.y..band.y + band.h {
+            for x in band.x..band.x + band.w {
+                im.set(x - u.x, yy - u.y, buf[(yy - work.y).to_u64() * work.w.to_u64() + (x - work.x).to_u64()].clamped().to_rgba())
+            }
+        }
+        y = y + rows
+    }
+    (im, u)
+}
+
+/// Pseudo-random pixels. `kind` 0 is opaque, 1 has any alpha, 2 is mostly clear, 3 is opaque but for some rows.
+@overflow(wrap)
+priv fn speckled(w: i32, h: i32, kind: i32, seed: u32) -> Image {
+    let im = Image.new(w, h)
+    let s = seed * 2654435761 + 12345
+    for y in 0..h {
+        for x in 0..w {
+            s = s ^ (s << 13)
+            s = s ^ (s >> 17)
+            s = s ^ (s << 5)
+            let a: u8 = match kind {
+                0 => 255,
+                1 => (s >> 24).to_u8(),
+                2 => if s % 7 == 0 { (s >> 24).to_u8() } else { 0 },
+                _ => if y % 11 == 3 { (s >> 24).to_u8() } else { 255 },
+            }
+            im.set(x, y, Rgba { r: s.to_u8(), g: (s >> 8).to_u8(), b: (s >> 16).to_u8(), a: a })
+        }
+    }
+    im
+}
+
+priv const SIDES: [(i32, i32); 11] = [(1, 1), (2, 1), (1, 9), (7, 5), (8, 8), (9, 17), (31, 3), (33, 40), (64, 64), (130, 21), (301, 157)]
+
+test "scaling gives the bytes of the plain loops" {
+    let k: u32 = 0
+    for (w, h) in SIDES {
+        for (tw, th) in [(1i32, 1i32), (5, 3), (16, 9), (40, 33), (150, 78), (333, 60)] {
+            k = k + 1
+            let im = speckled(w, h, (k % 4).to_i32(), k)
+            let at = Rect.new((k % 5).to_i32() - 2, (k % 3).to_i32() - 1, w, h)
+            let sx = tw.to_f64() / w.to_f64()
+            let sy = th.to_f64() / h.to_f64()
+            for m in [Resample.Nearest, Resample.Bilinear, Resample.Bicubic, Resample.Lanczos3] {
+                for edge in [at, grown(at, 2)] {
+                    let to = scaled_rect(at, sx, sy)
+                    assert scale_plane(im, at, edge, sx, sy, to, m).pixels == plain_scale(im, at, edge, sx, sy, to, m).pixels
+                }
+            }
+        }
+    }
+}
+
+test "a strong reduction gives the bytes of the plain loops" {
+    let im = speckled(700, 900, 1, 5)
+    let at = Rect.new(0, 0, 700, 900)
+    for m in [Resample.Bilinear, Resample.Bicubic, Resample.Lanczos3] {
+        for (w, h) in [(3i32, 2i32), (20, 11), (7, 600)] {
+            let sx = w.to_f64() / 700.0
+            let sy = h.to_f64() / 900.0
+            let to = Rect.new(0, 0, w, h)
+            assert scale_plane(im, at, at, sx, sy, to, m).pixels == plain_scale(im, at, at, sx, sy, to, m).pixels
+        }
+    }
+}
+
+test "turning and mirroring give the bytes of the plain loops" {
+    for (w, h) in SIDES {
+        let im = speckled(w, h, 1, 7)
+        for q in -1i32..5 { assert im.turned(q).pixels == plain_turned(im, q).pixels && im.turned(q).width == plain_turned(im, q).width }
+        for across in [true, false] { assert im.flipped(across).pixels == plain_flipped(im, across).pixels }
+    }
+}
+
+test "blurs of a layer give the bytes of the plain loops" {
+    let k: u32 = 0
+    for (w, h) in SIDES {
+        for f in [
+            Filter.GaussianBlur { radius: 0.0 }, Filter.GaussianBlur { radius: 0.6 }, Filter.GaussianBlur { radius: 3.0 }, Filter.GaussianBlur { radius: 4.0 },
+            Filter.GaussianBlur { radius: 4.5 }, Filter.GaussianBlur { radius: 21.0 }, Filter.BoxBlur { radius: 0 }, Filter.BoxBlur { radius: 1 }, Filter.BoxBlur { radius: 30 },
+        ] {
+            for (dx, dy, cw, ch) in [(0i32, 0i32, w, h), (13, 6, w + 40, h + 21), (-5, -3, w + 1, h + 1)] {
+                k = k + 1
+                let ed = Editor.new(move Document.new(cw, ch)?)
+                let id = ed.add_image_layer("spots", move speckled(w, h, (k % 4).to_i32(), k), dx, dy)?
+                let i = ed.find(id)?
+                if ed.doc.layers[i].image.content_bounds().is_empty() { continue }
+                let (im, at) = plain_filter(ed.doc.layers[i], f, ed.doc.rect())
+                ed.filter(f)?
+                assert ed.doc.layers[i].image.pixels == im.pixels && ed.doc.layers[i].bounds() == at
+            }
+        }
+    }
+}
+
+test "blurs across several bands give the bytes of the plain loops" {
+    for f in [Filter.GaussianBlur { radius: 3.0 }, Filter.GaussianBlur { radius: 9.0 }, Filter.GaussianBlur { radius: 100.0 }, Filter.BoxBlur { radius: 5 }] {
+        for kind in 0i32..4 {
+            let ed = Editor.new(move Document.from_image("tall", move speckled(131, 1201, kind, 3))?)
+            let (im, _) = plain_filter(ed.doc.layers[0], f, ed.doc.rect())
+            ed.filter(f)?
+            assert ed.doc.layers[0].image.pixels == im.pixels
+        }
+    }
+}
+
+test "blurs of pixels in memory give the values of the plain loops" {
+    for (w, h) in SIDES {
+        let l = Editor.new(move Document.from_image("p", move speckled(w, h, 1, 11))?).doc.layers[0].image.duplicate()
+        let a: Vec<Px> = [Px.from_rgba(l.get(i.to_i32() % w, i.to_i32() / w)) for i in 0..(w * h).to_u64()]
+        premultiply(mut a)
+        for r in [0.6f32, 2.0, 7.0] {
+            let b = a.slice(0, a.len())
+            let c = a.slice(0, a.len())
+            convolve(mut b, w, h, gaussian_kernel(r))
+            plain_convolve(mut c, w, h, gaussian_kernel(r))
+            for i in 0..b.len() { assert b[i].r == c[i].r && b[i].g == c[i].g && b[i].b == c[i].b && b[i].a == c[i].a }
+            box_passes(mut b, w, h, boxes_for_gauss(r))
+            plain_box_passes(mut c, w, h, boxes_for_gauss(r))
+            for i in 0..b.len() { assert b[i].r == c[i].r && b[i].g == c[i].g && b[i].b == c[i].b && b[i].a == c[i].a }
+        }
+    }
+}
+
+test "a scaled pixel that has only itself keeps its bytes" {
+    // The nearest filter copies pixels; this is why it may.
+    let from: Vec<u8> = []
+    for a in 0..256u64 { for c in 0..256u64 { for v in [c.to_u8(), (255 - c).to_u8(), c.to_u8(), a.to_u8()] { from.push(v) } } }
+    let line = Vec.filled<f32>(from.len(), 0.0)
+    pixels_in(from.view_of(), mut line[0..line.len()])
+    let to = Vec.filled<u8>(from.len(), 9)
+    pixels_out(line.view_of(), true, mut to[0..to.len()])
+    for i in 0..from.len() { assert to[i] == (if i < 1024 { 0 } else { from[i] }) }
+}
+
+test "the box around content and around a mask is tight" {
+    for (w, h) in SIDES {
+        for seed in 1u32..30 {
+            let im = speckled(w, h, 2, seed)
+            // Fewer and fewer pixels, down to none.
+            for i in 0..(w * h).to_u64() { if (i * 7 + seed.to_u64()) % (seed.to_u64() * seed.to_u64()) != 0 { im.pixels[i * 4 + 3] = 0 } }
+            let x0 = w
+            let y0 = h
+            let x1 = -1
+            let y1 = -1
+            for y in 0..h {
+                for x in 0..w {
+                    if im.get(x, y).a == 0 { continue }
+                    x0 = std.num.min(x0, x)
+                    x1 = std.num.max(x1, x)
+                    y0 = std.num.min(y0, y)
+                    y1 = y
+                }
+            }
+            let want = if x1 < 0 { Rect.new(0, 0, 0, 0) } else { Rect.new(x0, y0, x1 - x0 + 1, y1 - y0 + 1) }
+            assert im.content_bounds() == want
+            let m = Mask.filled(w, h, 0)
+            for i in 0..m.data.len() { m.data[i] = im.pixels[i * 4 + 3] }
+            assert m.bounds() == want
+        }
+    }
+}

@@ -1,0 +1,297 @@
+namespace photobleed.formats
+
+test "PackBits literal and repeated runs end at row boundaries" {
+    let dst = Vec.filled(6, 0u8)
+    unpack([128, 1, 21, 22, 253, 19], mut dst.view_of_mut())?
+    assert dst[0] == 21 && dst[1] == 22 && dst[5] == 19
+    assert (try unpack([249, 1], mut dst.view_of_mut())).is_err()
+    assert (try unpack([2, 1], mut dst.view_of_mut())).is_err()
+    let raw = Vec.filled(3, 0u8)
+    read_planes([0, 0, 34, 45, 98], mut raw, 3, 1, 0, 1, true)?
+    assert raw[2] == 98
+}
+
+test "Layered PSD retains off-canvas pixels, mask, Unicode and blend settings" {
+    let d = photobleed.engine.Document.with_background(271, 7, photobleed.engine.Rgba.white())?
+    let im = photobleed.engine.Image.filled(269, 4, photobleed.engine.Rgba { r: 201, g: 19, b: 4, a: 129 })
+    for x in 0i32..269 { im.set(x, 1, photobleed.engine.Rgba { r: x.to_u8(), g: 1, b: 2, a: 3 }) }
+    let layer = photobleed.engine.Layer.pixel("Caffè 水", move im, -3, 1)
+    layer.mask = .Some(move photobleed.engine.Mask.filled(271, 7, 139))
+    layer.mask_enabled = false
+    layer.locked = true
+    layer.opacity = 0.6
+    layer.blend = .Screen
+    layer.visible = false
+    d.push_layer(move layer)
+    d.active = 1
+    let bytes = encode_psd(d, d.layers[0].image)?
+    let loaded = decode_psd(bytes)?
+    assert loaded.layers.len() == 2 && loaded.active == 1
+    let top = loaded.layers[1]
+    assert top.image.get(197, 1).r == 197 && top.image.get(268, 3).a == 129
+    assert top.x == -3 && top.y == 1 && top.blend == .Screen
+    assert top.name == "Caffè 水" && top.locked && !top.visible && !top.mask_enabled
+    assert top.mask is .Some(m) && m.get(12, 4) == 139
+    for n in [0u64, 10, 28, bytes.len() / 2, bytes.len() - 1] {
+        assert (try decode_psd(bytes[..n])).is_err()
+    }
+    bytes[23] = 16
+    assert (try decode_psd(bytes)).is_err()
+}
+
+priv fn put_block(mut out: Vec<u8>, key: [u8], payload: [u8]) {
+    out.push_bytes(b"8BIM")
+    out.push_bytes(key)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    if payload.len() % 2 != 0 { out.push(0) }
+}
+
+// One image resource with an empty name.
+priv fn put_resource(mut out: Vec<u8>, id: u32, payload: [u8]) {
+    out.push_bytes(b"8BIM")
+    out.push_u16_be(id.to_u16())
+    out.push_u16_be(0)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    if payload.len() % 2 != 0 { out.push(0) }
+}
+
+// A flat 8 x 4 PSD. Every pixel holds `pixel`, the lower two rows with 255 in the fourth channel.
+priv fn flat(count: u64, pixel: [u8], resources: [u8], section: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_bytes(b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00")
+    out.push_u16_be(count.to_u16())
+    out.push_u32_be(4)
+    out.push_u32_be(8)
+    out.push_u16_be(8)
+    out.push_u16_be(3)
+    out.push_u32_be(0)
+    out.push_u32_be(resources.len().to_u32())
+    out.push_bytes(resources)
+    out.push_u32_be(section.len().to_u32())
+    out.push_bytes(section)
+    out.push_u16_be(0)
+    for c in 0..count { for y in 0..4 { for _ in 0..8 { out.push(if c == 3 && y >= 2 { 255 } else { pixel[c] }) } } }
+    out
+}
+
+// A saved file whose second layer carries `payload` under `key`. The locked state of the layer is swapped for it.
+priv fn with_layer_block(key: [u8], payload: u32) -> Vec<u8> fails { Error } {
+    let d = photobleed.engine.Document.with_background(8, 4, photobleed.engine.Rgba.white()) ?? fail .Size
+    let layer = photobleed.engine.Layer.pixel("top", move photobleed.engine.Image.filled(2, 2, photobleed.engine.Rgba.black()), 1, 1)
+    layer.locked = true
+    d.push_layer(move layer)
+    let bytes = encode_psd(d, d.layers[0].image)?
+    for i in 0..bytes.len() {
+        if tag(bytes, i, b"8BIMlspf") {
+            for k in 0u64..4 { bytes[i + 4 + k] = key[k] }
+            bytes.put_u32_be(i + 12, payload)
+            return bytes
+        }
+    }
+    fail .Corrupt
+}
+
+// The error of opening `data`, or "opened", and then what was dropped.
+priv fn psd_outcome(data: [u8]) -> str {
+    let dropped = Vec.new<str>()
+    let what = try { let _ = decode_psd_with_warnings(data, mut dropped)?; "opened" } catch { e => describe(e) }
+    for d in dropped { what = "$what, $d" }
+    what
+}
+
+test "a layer without pixels survives a PSD save" {
+    let d = photobleed.engine.Document.with_background(300, 100, photobleed.engine.Rgba.white())?
+    let empty = photobleed.engine.Layer.pixel("empty", move photobleed.engine.Image.new(0, 0), 0, 0)
+    empty.mask = .Some(move photobleed.engine.Mask.filled(300, 100, 77))
+    d.push_layer(move empty)
+    d.add_image("top", move photobleed.engine.Image.filled(2, 3, photobleed.engine.Rgba.black()), 5, 6)
+    let r = decode_psd(encode_psd(d, d.layers[0].image)?)?
+    assert r.layers.len() == 3
+    assert r.layers[1].name == "empty" && r.layers[1].image.width == 0 && r.layers[1].image.height == 0
+    assert r.layers[1].mask is .Some(m) && m.get(299, 99) == 77
+    assert r.layers[2].bounds() == photobleed.engine.Rect.new(5, 6, 2, 3)
+    d.layers[1].image = photobleed.engine.Image.new(0, 5)
+    assert (try encode_psd(d, d.layers[0].image)).is_err()
+}
+
+test "PSD advanced blending is refused unless it has its default" {
+    for key in ["knko", "infx", "lmgm", "vmgm"] {
+        assert psd_outcome(with_layer_block(std.bytes.of_str(key), 0)?) == "opened"
+        assert psd_outcome(with_layer_block(std.bytes.of_str(key), 0x01000000)?).contains("advanced blending")
+    }
+    assert psd_outcome(with_layer_block(b"knko", 0x02000000)?).contains("advanced blending")
+    for key in ["clbl", "tsly"] {
+        assert psd_outcome(with_layer_block(std.bytes.of_str(key), 0x01000000)?) == "opened"
+        assert psd_outcome(with_layer_block(std.bytes.of_str(key), 0)?).contains("advanced blending")
+    }
+    // The payload lists a channel to leave out.
+    assert psd_outcome(with_layer_block(b"brst", 1)?).contains("leaves out colour channels")
+    assert psd_outcome(with_layer_block(b"lclr", 0)?) == "opened"
+    assert psd_outcome(with_layer_block(b"lclr", 0x00020000)?) == "opened, layer label colours"
+}
+
+test "only the full PSD lock locks a layer" {
+    let full = with_layer_block(b"lspf", 0x80000000)?
+    assert decode_psd(full)?.layers[1].locked && psd_outcome(full) == "opened"
+    for part in [1u32, 2, 4, 7, 8] {
+        let f = with_layer_block(b"lspf", part)?
+        assert !decode_psd(f)?.layers[1].locked
+        assert psd_outcome(f) == "opened, locks on only part of a layer"
+    }
+    let d = photobleed.engine.Document.with_background(8, 4, photobleed.engine.Rgba.white())?
+    d.layers[0].locked = true
+    let saved = encode_psd(d, d.layers[0].image)?
+    let found = false
+    for i in 0..saved.len() { if tag(saved, i, b"8BIMlspf\x00\x00\x00\x04\x80\x00\x00\x00") { found = true } }
+    assert found
+}
+
+test "a named fourth channel of a flat PSD is no transparency" {
+    let names = Vec.new<u8>()
+    put_resource(mut names, 1006, b"\x07Alpha 1")
+    let f = flat(4, [200, 100, 50, 0], names, [])
+    let d = decode_psd(f)?
+    for y in 0i32..4 { assert d.layers[0].image.get(3, y) == photobleed.engine.Rgba { r: 200, g: 100, b: 50, a: 255 } }
+    assert psd_outcome(f) == "opened, saved alpha channels"
+    // The Unicode name wins, and "Transparency" is what Photoshop calls the real one.
+    let wide = Vec.new<u8>()
+    wide.push_u32_be(13)
+    for b in b"Transparency\x00" { wide.push_u16_be(b.to_u16()) }
+    put_resource(mut names, 1045, wide)
+    assert decode_psd(flat(4, [200, 100, 50, 0], names, []))?.layers[0].image.get(3, 0).a == 0
+    let spot = Vec.new<u8>()
+    put_resource(mut spot, 1006, b"\x03Ink")
+    put_resource(mut spot, 1077, b"\x00\x00\x00\x01\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x64\x02")
+    assert psd_outcome(flat(4, [200, 100, 50, 0], spot, [])).contains("spot colour")
+}
+
+test "transparency of a flat PSD loses its white matte" {
+    // 50 at half alpha over white is stored as 152.
+    let f = flat(4, [255, 152, 127, 128], [], [])
+    let d = decode_psd(f)?
+    assert d.layers[0].image.get(0, 0) == photobleed.engine.Rgba { r: 255, g: 50, b: 0, a: 128 }
+    assert d.layers[0].image.get(0, 3) == photobleed.engine.Rgba { r: 255, g: 152, b: 127, a: 255 }
+    assert decode_psd(flat(4, [255, 255, 255, 0], [], []))?.layers[0].image.get(0, 0) == photobleed.engine.Rgba { r: 0, g: 0, b: 0, a: 0 }
+    assert decode_psd(flat(3, [9, 8, 7], [], []))?.layers[0].image.get(0, 0) == photobleed.engine.Rgba { r: 9, g: 8, b: 7, a: 255 }
+    for a in 1u32..256 { for c in 0u32..256 {
+        let back = unmatte(matte(c.to_u8(), a.to_u8()), a.to_u8()).to_i32()
+        assert (back - c.to_i32()).abs() <= 255 / (2 * a.to_i32()) + 1
+    } }
+}
+
+test "PSD data the document cannot keep is named once" {
+    let res = Vec.new<u8>()
+    put_resource(mut res, 1005, b"\x00\x48\x00\x00\x00\x01\x00\x01\x00\x48\x00\x00\x00\x01\x00\x01")
+    put_resource(mut res, 1032, b"\x00\x00\x00\x01\x00\x00\x02\x40\x00\x00\x02\x40\x00\x00\x00\x00")
+    assert psd_outcome(flat(3, [1, 2, 3], res, [])) == "opened"
+    put_resource(mut res, 1032, b"\x00\x00\x00\x01\x00\x00\x02\x40\x00\x00\x02\x40\x00\x00\x00\x01\x00\x00\x00\x20\x00")
+    put_resource(mut res, 1039, b"icc")
+    put_resource(mut res, 1058, b"exif")
+    put_resource(mut res, 1060, b"<x:xmpmeta/>")
+    put_resource(mut res, 2000, b"path")
+    put_resource(mut res, 1025, b"path")
+    put_resource(mut res, 1065, b"comps")
+    assert psd_outcome(flat(3, [1, 2, 3], res, [])) == "opened, guides, the colour profile, EXIF metadata, XMP metadata, paths, Photoshop-only data"
+}
+
+test "harmless blocks after the PSD layers are skipped" {
+    // No layers and no mask display settings, then the blocks.
+    let section = Vec.new<u8>()
+    section.push_u32_be(0)
+    section.push_u32_be(0)
+    put_block(mut section, b"cinf", b"abc")
+    put_block(mut section, b"Patt", [])
+    put_block(mut section, b"FMsk", b"\x00\x01")
+    section.push_u16_be(0)
+    assert psd_outcome(flat(3, [1, 2, 3], [], section)) == "opened, Photoshop-only data"
+    let names = Vec.new<u8>()
+    put_resource(mut names, 1006, b"\x07Alpha 1")
+    put_block(mut section, b"Mt16", [])
+    assert decode_psd(flat(4, [255, 255, 255, 0], names, section))?.layers[0].image.get(0, 0).a == 0
+    put_block(mut section, b"Lr16", b"layers")
+    assert psd_outcome(flat(3, [1, 2, 3], [], section)).contains("Lr16")
+}
+
+test "a PSD mask keeps what it holds past the canvas" {
+    for back in [0u8, 255, 139] {
+        for r in [photobleed.engine.Rect.new(300, 40, 5, 6), photobleed.engine.Rect.new(-7, -3, 600, 2), photobleed.engine.Rect.new(20, 500, 3, 3)] {
+            let d = photobleed.engine.Document.with_background(300, 100, photobleed.engine.Rgba.white())?
+            let m = photobleed.engine.Mask.filled(300, 100, back)
+            m.set(299, 99, 7)
+            m.beyond = .Some(photobleed.engine.MaskPart { rect: r, data: Vec.filled(r.w.to_u64() * r.h.to_u64(), 9) })
+            d.layers[0].mask = .Some(move m)
+            let f = encode_psd(d, d.layers[0].image)?
+            assert psd_outcome(f) == "opened"
+            let loaded = decode_psd(f)?
+            let .Some(k) = loaded.layers[0].mask else { assert false; return }
+            assert k.outside == back && k.get(299, 99) == 7 && k.get(0, 0) == back
+            let .Some(p) = k.beyond else { assert false; return }
+            assert p.rect == r && p.data.view_of().all(|v| v == 9)
+            assert encode_psd(loaded, d.layers[0].image)? == f
+            // Bit 2 of the mask flags inverts the mask. They follow a rectangle and the default value.
+            let at = 0u64
+            for i in 0..f.len() { if at == 0 && tag(f, i, b"8BIMnorm") { at = i } }
+            assert at > 0
+            assert f.view_of()[at + 16 + 3] == 20
+            f[at + 20 + 17] = 4
+            let .Some(n) = decode_psd(f)?.layers[0].mask else { assert false; return }
+            assert n.outside == 255 - back && n.get(299, 99) == 248 && n.at(r.x, r.y) == 246 && n.get(0, 0) == 255 - back
+        }
+    }
+}
+
+test "a mask too far off the canvas for PSD is refused" {
+    let d = photobleed.engine.Document.with_background(300, 100, photobleed.engine.Rgba.white())?
+    let m = photobleed.engine.Mask.filled(300, 100, 0)
+    m.beyond = .Some(photobleed.engine.MaskPart { rect: photobleed.engine.Rect.new(40000, 0, 1, 1), data: [9] })
+    d.layers[0].mask = .Some(move m)
+    let why = try { let _ = encode_psd(d, d.layers[0].image)?; "saved" } catch { e => describe(e) }
+    assert why.contains("a mask that reaches this far")
+}
+
+// How many channels the first layer record has. It follows the lengths of the section and the layer info, the count and a rectangle.
+priv fn first_channels(f: [u8]) -> u64 {
+    let r = std.bytes.Reader.new(f)
+    let _ = r.skip(30)
+    let n = r.u32_be() ?? 0
+    let _ = r.skip(n.to_u64())
+    be16(f, r.pos() + 10 + 16)
+}
+
+test "the Background keeps its place in a PSD" {
+    let d = photobleed.engine.Document.with_background(8, 4, photobleed.engine.Rgba.white())?
+    d.add_image("top", move photobleed.engine.Image.filled(2, 2, photobleed.engine.Rgba.black()), 0, 0)
+    d.layers[0].name = "Hintergrund"
+    d.layers[0].background = false
+    let plain = encode_psd(d, d.layers[0].image)?
+    assert first_channels(plain) == 4 && !decode_psd(plain)?.layers[0].background
+    // Opaque: no transparency channel, as Photoshop stores it.
+    d.layers[0].background = true
+    let f = encode_psd(d, d.layers[0].image)?
+    assert first_channels(f) == 3 && psd_outcome(f) == "opened"
+    let r = decode_psd(f)?
+    assert r.layers[0].background && !r.layers[0].locked && !r.layers[1].background
+    assert r.layers[0].image.get(7, 3) == photobleed.engine.Rgba.white()
+    // With holes, or with a mask, the locks alone say it and no pixel is lost.
+    d.layers[0].locked = true
+    d.layers[0].image.set(1, 1, photobleed.engine.Rgba { r: 4, g: 5, b: 6, a: 7 })
+    let holes = encode_psd(d, d.layers[0].image)?
+    assert first_channels(holes) == 4 && psd_outcome(holes) == "opened"
+    let h = decode_psd(holes)?
+    assert h.layers[0].background && h.layers[0].locked && h.layers[0].image.get(1, 1).a == 7
+    d.layers[0].image.set(1, 1, photobleed.engine.Rgba.white())
+    d.layers[0].mask = .Some(move photobleed.engine.Mask.filled(8, 4, 99))
+    let masked = encode_psd(d, d.layers[0].image)?
+    assert first_channels(masked) == 5 && decode_psd(masked)?.layers[0].background
+    // Above the bottom, or clipped, the flag means nothing.
+    d.layers[0].background = false
+    d.layers[1].background = true
+    assert !decode_psd(encode_psd(d, d.layers[0].image)?)?.layers[1].background
+    d.layers[0].background = true
+    d.layers[0].clipped = true
+    assert !decode_psd(encode_psd(d, d.layers[0].image)?)?.layers[0].background
+    assert decode_psd(flat(3, [1, 2, 3], [], []))?.layers[0].background
+    assert !decode_psd(flat(4, [1, 2, 3, 0], [], []))?.layers[0].background
+}

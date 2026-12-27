@@ -1,0 +1,164 @@
+namespace photobleed.engine
+
+priv fn g8(v: u8) -> Rgba { Rgba { r: v, g: v, b: v, a: 255 } }
+priv fn c8(r: u8, g: u8, b: u8) -> Rgba { Rgba { r: r, g: g, b: b, a: 255 } }
+priv fn near(a: Rgba, b: Rgba, d: i32) -> bool {
+    (a.r.to_i32() - b.r.to_i32()).abs() <= d && (a.g.to_i32() - b.g.to_i32()).abs() <= d && (a.b.to_i32() - b.b.to_i32()).abs() <= d && a.a == b.a
+}
+priv fn plain_levels() -> LevelsChannel { LevelsChannel.identity() }
+priv fn pt8(i: f32, o: f32) -> CurvePoint { CurvePoint { input: i / 255.0, output: o / 255.0 } }
+priv fn zero3() -> Rgb { Rgb { r: 0.0, g: 0.0, b: 0.0 } }
+
+test "neutral settings leave colours alone" {
+    let same: Vec<Adjust> = [
+        Adjust.BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false },
+        Adjust.BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: true },
+        Adjust.Levels { master: plain_levels(), red: plain_levels(), green: plain_levels(), blue: plain_levels() },
+        Adjust.Curves { master: [], red: [], green: [], blue: [], pencil: false },
+        Adjust.Exposure { exposure: 0.0, offset: 0.0, gamma: 1.0 },
+        Adjust.Vibrance { vibrance: 0.0, saturation: 0.0 },
+        Adjust.HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: [] },
+        Adjust.ColorBalance { shadows: zero3(), midtones: zero3(), highlights: zero3(), preserve_luminosity: true },
+        Adjust.PhotoFilter { color: Rgb { r: 0.9, g: 0.5, b: 0.0 }, density: 0.0, preserve_luminosity: true },
+        Adjust.SelectiveColor { relative: true, adjustments: [] },
+    ]
+    for a in same {
+        for c in [c8(0, 0, 0), c8(255, 255, 255), c8(12, 200, 99), c8(240, 160, 30), c8(1, 2, 3)] {
+            assert near(a.color(c), c, 0)
+        }
+    }
+}
+
+test "invert, desaturate, posterize and threshold" {
+    assert Adjust.Invert.color(c8(0, 100, 255)) == c8(255, 155, 0)
+    assert Adjust.Grayscale.color(c8(200, 100, 0)) == g8(100)
+    let p = Adjust.Posterize { levels: 3 }
+    assert p.color(g8(85)) == g8(0)
+    assert p.color(g8(86)) == g8(127)
+    assert p.color(g8(255)) == g8(255)
+    let t = Adjust.Threshold { level: 128.0 / 255.0 }
+    assert t.color(g8(127)) == g8(0)
+    assert t.color(g8(128)) == g8(255)
+}
+
+test "levels use whole levels like upstream" {
+    // 44..214: 45, 46, 47, 48 stretch to 1.5, 3, 4.5, 6, each half rounding up.
+    let ch = LevelsChannel { in_black: 44.0 / 255.0, in_white: 214.0 / 255.0, ..plain_levels() }
+    let a = Adjust.Levels { master: ch, red: plain_levels(), green: plain_levels(), blue: plain_levels() }
+    assert a.color(g8(45)) == g8(2)
+    assert a.color(g8(46)) == g8(3)
+    assert a.color(g8(47)) == g8(5)
+    assert a.color(g8(48)) == g8(6)
+    assert a.color(g8(214)) == g8(255)
+    // Equal points are a threshold just above the black point.
+    let cut = LevelsChannel { in_black: 128.0 / 255.0, in_white: 128.0 / 255.0, ..plain_levels() }
+    let b = Adjust.Levels { master: cut, red: plain_levels(), green: plain_levels(), blue: plain_levels() }
+    assert b.color(g8(128)) == g8(0)
+    assert b.color(g8(129)) == g8(255)
+}
+
+test "the channel curve is applied before the master" {
+    let a = Adjust.Curves {
+        master: [pt8(0.0, 0.0), pt8(128.0, 200.0), pt8(255.0, 255.0)],
+        red: [pt8(0.0, 0.0), pt8(128.0, 64.0), pt8(255.0, 255.0)],
+        green: [], blue: [], pencil: false,
+    }
+    // Upstream's measured values.
+    assert a.color(g8(192)).r == 217
+    assert a.color(g8(128)).r == 114
+    assert a.color(g8(64)).r == 37
+}
+
+test "modern brightness and contrast pin black and white" {
+    for b in [-150.0f32, -50.0, 50.0, 100.0, 150.0] {
+        let a = Adjust.BrightnessContrast { brightness: b, contrast: 30.0, legacy: false }
+        assert a.color(g8(0)) == g8(0)
+        assert a.color(g8(255)) == g8(255)
+    }
+    let up = Adjust.BrightnessContrast { brightness: 150.0, contrast: 0.0, legacy: false }
+    assert near(up.color(g8(200)), g8(253), 1)
+    let down = Adjust.BrightnessContrast { brightness: -150.0, contrast: 0.0, legacy: false }
+    assert near(down.color(g8(254)), g8(214), 2)
+    let legacy = Adjust.BrightnessContrast { brightness: 0.0, contrast: 100.0, legacy: true }
+    assert legacy.color(g8(126)) == g8(0)
+    assert legacy.color(g8(127)) == g8(255)
+}
+
+test "hue and saturation match the measured colours" {
+    let a = Adjust.HueSaturation { hue: 40.0, saturation: 25.0, lightness: -10.0, colorize: false, ranges: [] }
+    assert near(a.color(c8(240, 160, 30)), c8(173, 243, 0), 1)
+    let ranges = [HueRange.neutral(i) for i in 0..6]
+    ranges[0].saturation = -50.0
+    let b = Adjust.HueSaturation { hue: 0.0, saturation: -50.0, lightness: 0.0, colorize: false, ranges: move ranges }
+    assert near(b.color(c8(255, 0, 0)), c8(159, 95, 95), 1)
+    let blues = [HueRange.neutral(i) for i in 0..6]
+    blues[4].lightness = 50.0
+    let c = Adjust.HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: move blues }
+    assert near(c.color(c8(0, 29, 115)), c8(57, 71, 115), 1)
+    let tint = Adjust.HueSaturation { hue: 0.0, saturation: 100.0, lightness: 0.0, colorize: true, ranges: [] }
+    assert tint.color(g8(128)).r > 250
+}
+
+test "selective color shifts are clamped to the ink" {
+    let zero = InkShift { cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 0.0 }
+    let adj = Vec.filled<InkShift>(9, zero)
+    adj[7] = InkShift { cyan: 50.0, ..zero }
+    let a = Adjust.SelectiveColor { relative: false, adjustments: move adj }
+    assert near(a.color(g8(64)), Rgba { r: 32, g: 64, b: 64, a: 255 }, 1)
+    assert near(a.color(g8(192)), Rgba { r: 129, g: 192, b: 192, a: 255 }, 1)
+}
+
+test "black and white, mixer and gradient map" {
+    let bw = Adjust.BlackWhite { weights: [40.0, 60.0, 40.0, 60.0, 20.0, 80.0], tint: .None }
+    assert bw.color(c8(255, 0, 0)) == g8(102)
+    assert bw.color(c8(255, 255, 0)) == g8(153)
+    assert bw.color(g8(77)) == g8(77)
+    let row = MixRow { red: 0.0, green: 1.0, blue: 0.0, constant: 0.0 }
+    let mono = Adjust.ChannelMixer { matrix: [row], monochrome: true }
+    assert mono.color(c8(9, 88, 200)) == g8(88)
+    let black = GradientStop { position: 0.0, color: grey(0.0) }
+    let red = GradientStop { position: 1.0, color: Rgb { r: 1.0, g: 0.0, b: 0.0 } }
+    let map = Adjust.GradientMap { stops: [black, red], reverse: false, dither: false }
+    assert map.color(g8(255)) == c8(255, 0, 0)
+    assert map.color(g8(100)) == c8(100, 0, 0)
+}
+
+test "an identity cube changes nothing" {
+    let table: Vec<f32> = []
+    for b in 0..2 { for g in 0..2 { for r in 0..2 {
+        table.push(r.to_f32())
+        table.push(g.to_f32())
+        table.push(b.to_f32())
+    } } }
+    for tetra in [false, true] {
+        let a = Adjust.ColorLookup { name: "id", lut: table.slice(0, 24), size: 2, tetrahedral: tetra, dither: false }
+        assert a.color(c8(13, 200, 99)) == c8(13, 200, 99)
+    }
+}
+
+test "exposure and vibrance move the right way" {
+    let up = Adjust.Exposure { exposure: 1.0, offset: 0.0, gamma: 1.0 }
+    // 2^(1/2.2) times brighter
+    assert near(up.color(g8(100)), g8(137), 1)
+    let v = Adjust.Vibrance { vibrance: 0.0, saturation: -100.0 }
+    let o = v.color(c8(200, 100, 50))
+    assert o.r == o.g && o.g == o.b
+    let more = Adjust.Vibrance { vibrance: 100.0, saturation: 0.0 }.color(c8(100, 120, 140))
+    assert more.r < 100
+}
+
+test "colour balance without luminosity moves one channel" {
+    let red = Rgb { r: 100.0, g: 0.0, b: 0.0 }
+    let a = Adjust.ColorBalance { shadows: zero3(), midtones: red, highlights: zero3(), preserve_luminosity: false }
+    let o = a.color(g8(128))
+    assert o.r > 170 && o.g == 128 && o.b == 128
+}
+
+test "hue shifts round half levels as upstream does" {
+    let a = Adjust.HueSaturation { hue: 25.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: [] }
+    // From PhotoCraft 0.24.6 output of colours whose red falls halfway between two levels.
+    assert a.color(c8(60, 111, 186)) == Rgba { r: 62, g: 60, b: 186, a: 255 }
+    assert a.color(c8(75, 116, 177)) == Rgba { r: 77, g: 75, b: 177, a: 255 }
+    assert a.color(c8(90, 121, 168)) == Rgba { r: 92, g: 90, b: 168, a: 255 }
+    assert a.color(c8(127, 133, 145)) == Rgba { r: 129, g: 127, b: 145, a: 255 }
+}

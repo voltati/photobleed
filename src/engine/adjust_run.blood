@@ -1,0 +1,450 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Kernel: Editor.adjust works on bytes, eight pixels at a time, where the formulas of adjust.blood allow it.
+// Why: a float copy of the layer costs sixteen bytes a pixel and several passes over memory.
+// Test: adjust_run_tests.blood#fast adjustments equal the formulas on every kind of pixel
+namespace photobleed.engine
+
+/// How the bytes of an adjustment are worked out.
+priv enum AdjustPlan {
+    /// Every channel turns into one that depends on it alone. The entries are shifted to their place in a pixel.
+    Tables { r: [u32; 256], g: [u32; 256], b: [u32; 256] },
+    /// Every channel is taken from 255.
+    Flip,
+    /// Turns of the hue circle, and saturation and lightness -1 to 1.
+    Hue { turn: f32, s: f32, l: f32 },
+    Grey,
+    /// Black & White without a tint.
+    Weights { w: [f32; 6] },
+    Mix { r: MixRow, g: MixRow, b: MixRow },
+    /// By the formula, remembering colours met before.
+    Colour,
+    /// The place of the pixel matters too.
+    Place,
+}
+
+/// The tables of an adjustment that works on each channel alone.
+priv fn plan_tables(a: Adjust) -> AdjustPlan {
+    let buf: Vec<Px> = [Px { r: k.to_f32() / 255.0, g: k.to_f32() / 255.0, b: k.to_f32() / 255.0, a: 1.0 } for k in 0..256]
+    apply_adjust(a, mut buf, Rect.new(0, 0, 256, 1))
+    let r: [u32; 256] = [0; 256]
+    let g: [u32; 256] = [0; 256]
+    let b: [u32; 256] = [0; 256]
+    let flips = true
+    for k in 0..256u64 {
+        let o = k.to_f32() / 255.0
+        r[k] = to_byte(lerp(o, buf[k].r, 1.0)).to_u32()
+        g[k] = to_byte(lerp(o, buf[k].g, 1.0)).to_u32() << 8
+        b[k] = to_byte(lerp(o, buf[k].b, 1.0)).to_u32() << 16
+        let v = 255 - k.to_u32()
+        flips = flips && r[k] == v && g[k] == v << 8 && b[k] == v << 16
+    }
+    if flips { AdjustPlan.Flip } else { AdjustPlan.Tables { r: r, g: g, b: b } }
+}
+
+priv fn plan_adjust(a: Adjust) -> AdjustPlan {
+    match a {
+        .BrightnessContrast { .. } => plan_tables(a),
+        .Levels { .. } => plan_tables(a),
+        .Curves { .. } => plan_tables(a),
+        .Exposure { .. } => plan_tables(a),
+        .ColorBalance { .. } => plan_tables(a),
+        .Invert => plan_tables(a),
+        .Posterize { .. } => plan_tables(a),
+        .HueSaturation { hue, saturation, lightness, colorize, ranges } => {
+            let turn = (hue + 0.0) / 360.0
+            // The eight at once turn by less than a whole circle only.
+            if colorize || ranges.len() > 0 || !finite(saturation) || !finite(lightness) || !(turn.abs() < 0.99) { AdjustPlan.Colour }
+            else { AdjustPlan.Hue { turn: turn, s: (saturation / 100.0).clamp(-1.0, 1.0), l: (lightness / 100.0).clamp(-1.0, 1.0) } }
+        },
+        .Grayscale => AdjustPlan.Grey,
+        .BlackWhite { weights, tint } => {
+            let w: [f32; 6] = [40.0, 60.0, 40.0, 60.0, 20.0, 80.0]
+            let plain = tint is .None
+            for i in 0..std.num.min(weights.len(), 6) {
+                w[i] = weights[i]
+                plain = plain && finite(w[i])
+            }
+            if plain { AdjustPlan.Weights { w: w } } else { AdjustPlan.Colour }
+        },
+        .ChannelMixer { matrix, monochrome } => {
+            if matrix.len() < (if monochrome { 1 } else { 3 }) { return AdjustPlan.Colour }
+            for m in matrix { if !(finite(m.red) && finite(m.green) && finite(m.blue) && finite(m.constant)) { return AdjustPlan.Colour } }
+            if monochrome { AdjustPlan.Mix { r: matrix[0], g: matrix[0], b: matrix[0] } } else { AdjustPlan.Mix { r: matrix[0], g: matrix[1], b: matrix[2] } }
+        },
+        .GradientMap { dither, .. } => if dither { AdjustPlan.Place } else { AdjustPlan.Colour },
+        .ColorLookup { dither, .. } => if dither { AdjustPlan.Place } else { AdjustPlan.Colour },
+        _ => AdjustPlan.Colour,
+    }
+}
+
+// ---- eight pixels at a time ----
+// A simd<u32, 8> holds pixels, red in the lowest byte; a simd<f32, 8> one channel of them, 0 to 1.
+
+@inline(always) priv fn f8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) priv fn p8(v: u32) -> simd<u32, 8> { std.simd.u32x8.splat(v) }
+@inline(always) priv fn pick8(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+@inline(always) priv fn max8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(a, b) }
+@inline(always) priv fn min8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(a, b) }
+@inline(always) priv fn clamp8(v: simd<f32, 8>) -> simd<f32, 8> { min8(max8(v, f8(0.0)), f8(1.0)) }
+@inline(always) priv fn unit8(p: simd<u32, 8>, shift: u32) -> simd<f32, 8> { std.simd.u32x8.to_f32((p >> p8(shift)) & p8(255)) / f8(255.0) }
+
+/// `to_byte(lerp(old, new, 1.0))` of adjust's formula.
+@inline(always) priv fn byte8(old: simd<f32, 8>, new: simd<f32, 8>) -> simd<u32, 8> {
+    std.simd.f32x8.to_u32(clamp8(old + (new - old) * f8(1.0)) * f8(255.0) + f8(0.5))
+}
+
+@inline(always) priv fn lighten8(v: simd<f32, 8>, l: f32) -> simd<f32, 8> { if l > 0.0 { v + (f8(1.0) - v) * f8(l) } else { v * f8(1.0 + l) } }
+
+/// `rem_euclid(1.0)` for values above -1 and below 2.
+@inline(always) priv fn wrap8(v: simd<f32, 8>) -> simd<f32, 8> {
+    pick8(v < f8(0.0), v + f8(1.0), pick8(v >= f8(1.0), v - f8(1.0), v))
+}
+
+@inline(always) priv fn hue_channel8(turns: simd<f32, 8>, p: simd<f32, 8>, q: simd<f32, 8>) -> simd<f32, 8> {
+    let t = wrap8(turns)
+    let up = p + (q - p) * f8(6.0) * t
+    let down = p + (q - p) * (f8(2.0 / 3.0) - t) * f8(6.0)
+    pick8(t < f8(1.0 / 6.0), up, pick8(t < f8(0.5), q, pick8(t < f8(2.0 / 3.0), down, p)))
+}
+
+@inline(always) priv fn mix8(m: MixRow, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    clamp8(f8(m.red) * r + f8(m.green) * g + f8(m.blue) * b + f8(m.constant))
+}
+
+/// The pixels with new colours, in float as adjust.blood has them. Pixels without alpha are left to the caller.
+@inline(always)
+priv fn hue8(p: simd<u32, 8>, turn: f32, s: f32, l: f32) -> simd<u32, 8> {
+    let r = unit8(p, 0)
+    let g = unit8(p, 8)
+    let b = unit8(p, 16)
+    // Without ranges `hue_saturation` mixes each channel with the smallest by 0, which changes nothing.
+    let x = lighten8(r, l)
+    let y = lighten8(g, l)
+    let z = lighten8(b, l)
+    let mx = max8(max8(x, y), z)
+    let mn = min8(min8(x, y), z)
+    let light = (mx + mn) / f8(2.0)
+    let d = mx - mn
+    let flat = d < f8(0.0000001)
+    let dd = pick8(flat, f8(1.0), d)
+    let sat = d / pick8(flat, f8(1.0), pick8(light > f8(0.5), f8(2.0) - mx - mn, mx + mn))
+    let on_r = mx == x
+    let on_g = mx == y
+    let part = pick8(on_r, y - z, pick8(on_g, z - x, x - y)) / dd
+    let sixths = pick8(on_r, pick8(part < f8(0.0), part + f8(6.0), part), part + pick8(on_g, f8(2.0), f8(4.0)))
+    let h0 = pick8(flat, f8(0.0), sixths / f8(6.0))
+    let s0 = pick8(flat, f8(0.0), sat)
+    let s1 = if s > 0.0 { s0 / f8((1.0 - s).max(1.0 / 512.0)) } else { s0 * f8(1.0 + s) }
+    let s2 = clamp8(s1)
+    let h = wrap8(h0 + f8(turn))
+    let q = pick8(light < f8(0.5), light * (f8(1.0) + s2), light + s2 - light * s2)
+    let low = f8(2.0) * light - q
+    let grey = s2 <= f8(0.0)
+    let nr = pick8(grey, light, hue_channel8(h + f8(1.0 / 3.0), low, q))
+    let ng = pick8(grey, light, hue_channel8(h, low, q))
+    let nb = pick8(grey, light, hue_channel8(h - f8(1.0 / 3.0), low, q))
+    byte8(r, nr) | byte8(g, ng) << p8(8) | byte8(b, nb) << p8(16)
+}
+
+@inline(always)
+priv fn grey8(p: simd<u32, 8>) -> simd<u32, 8> {
+    let r = unit8(p, 0)
+    let g = unit8(p, 8)
+    let b = unit8(p, 16)
+    let v = (max8(max8(r, g), b) + min8(min8(r, g), b)) / f8(2.0)
+    byte8(r, v) | byte8(g, v) << p8(8) | byte8(b, v) << p8(16)
+}
+
+@inline(always)
+priv fn weights8(p: simd<u32, 8>, w: [f32; 6]) -> simd<u32, 8> {
+    let r = unit8(p, 0)
+    let g = unit8(p, 8)
+    let b = unit8(p, 16)
+    let mx = max8(max8(r, g), b)
+    let mn = min8(min8(r, g), b)
+    let mid = r + g + b - mx - mn
+    let primary = pick8((r >= g) & (r >= b), f8(w[0]), pick8(g >= b, f8(w[2]), f8(w[4])))
+    let secondary = pick8((b <= r) & (b <= g), f8(w[1]), pick8(r <= g, f8(w[3]), f8(w[5])))
+    let v = clamp8(mn + (mid - mn) * secondary / f8(100.0) + (mx - mid) * primary / f8(100.0))
+    byte8(r, v) | byte8(g, v) << p8(8) | byte8(b, v) << p8(16)
+}
+
+@inline(always)
+priv fn mixed8(p: simd<u32, 8>, mr: MixRow, mg: MixRow, mb: MixRow) -> simd<u32, 8> {
+    let r = unit8(p, 0)
+    let g = unit8(p, 8)
+    let b = unit8(p, 16)
+    byte8(r, mix8(mr, r, g, b)) | byte8(g, mix8(mg, r, g, b)) << p8(8) | byte8(b, mix8(mb, r, g, b)) << p8(16)
+}
+
+/// `new` colours where the pixel has alpha.
+@inline(always) priv fn keep_alpha8(old: simd<u32, 8>, new: simd<u32, 8>) -> simd<u32, 8> {
+    std.simd.u32x8.select(old > p8(0x00ffffff), new | (old & p8(0xff000000)), old)
+}
+
+/// Changes eight pixels of `row` from byte `i`.
+@inline(always)
+priv fn eight(plan: AdjustPlan, mut row: [u8], i: u64) {
+    let p = std.simd.u32x8.load(row, i)
+    let new = match plan {
+        .Flip => p ^ p8(0x00ffffff),
+        .Hue { turn, s, l } => hue8(p, turn, s, l),
+        .Grey => grey8(p),
+        .Weights { w } => weights8(p, w),
+        .Mix { r, g, b } => mixed8(p, r, g, b),
+        _ => p,
+    }
+    std.simd.u32x8.store(keep_alpha8(p, new & p8(0x00ffffff)), mut row, i)
+}
+
+/// Changes every pixel of `row` that has alpha.
+priv fn plan_row(plan: AdjustPlan, mut row: [u8]) {
+    let n = row.len()
+    if plan is .Tables { r, g, b } {
+        let i: u64 = 0
+        while i + 4 <= n {
+            if row[i + 3] != 0 {
+                let c = r[row[i].to_u64()] | g[row[i + 1].to_u64()] | b[row[i + 2].to_u64()]
+                row[i] = (c & 255).to_u8()
+                row[i + 1] = ((c >> 8) & 255).to_u8()
+                row[i + 2] = (c >> 16).to_u8()
+            }
+            i = i + 4
+        }
+        return
+    }
+    let i: u64 = 0
+    while i + 32 <= n {
+        eight(plan, mut row, i)
+        i = i + 32
+    }
+    if i < n {
+        // Clear pixels fill the last eight up.
+        let last: [u8; 32] = [0; 32]
+        for k in 0..n - i { last[k] = row[i + k] }
+        eight(plan, mut last, 0)
+        for k in 0..n - i { row[i + k] = last[k] }
+    }
+}
+
+// ---- by the formula ----
+
+/// Pixels that wait for the formula: their colour, the byte they start at and how much they are selected.
+priv struct Waiting { px: Vec<Px>, at: Vec<u64>, share: Vec<u8> }
+
+priv const MOST_WAITING: u64 = 8192
+priv const COLOURS_KEPT: u64 = 65536
+
+priv fn Waiting.push(mut q: Waiting, p: Px, at: u64, share: u8) {
+    q.px.push(p)
+    q.at.push(at)
+    q.share.push(share)
+}
+
+/// Works the waiting pixels out. `out` still holds their old colours.
+priv fn Waiting.settle(mut q: Waiting, a: Adjust, mut out: Vec<u8>, mut known: Vec<u64>) {
+    let n = q.at.len()
+    if n == 0 { return }
+    apply_adjust(a, mut q.px, Rect.new(0, 0, n.to_i32(), 1))
+    for k in 0..n {
+        let i = q.at[k]
+        let c = unit(q.share[k])
+        let p = q.px[k]
+        let old = out[i].to_u32() | out[i + 1].to_u32() << 8 | out[i + 2].to_u32() << 16
+        let r = to_byte(lerp(unit(out[i]), p.r, c))
+        let g = to_byte(lerp(unit(out[i + 1]), p.g, c))
+        let b = to_byte(lerp(unit(out[i + 2]), p.b, c))
+        out[i] = r
+        out[i + 1] = g
+        out[i + 2] = b
+        if q.share[k] == 255 && known.len() > 0 {
+            known[colour_slot(old)] = (old | 0x01000000).to_u64() << 32 | (r.to_u32() | g.to_u32() << 8 | b.to_u32() << 16).to_u64()
+        }
+    }
+    q.px.clear()
+    q.at.clear()
+    q.share.clear()
+}
+
+@inline(always) @overflow(wrap)
+priv fn colour_slot(c: u32) -> u64 { ((c * 0x9e3779b1) >> 16).to_u64() }
+
+/// Changes the pixels from byte `from` to `to` of `out`, whose colours it has not met before by the formula.
+priv fn colour_row(a: Adjust, mut out: Vec<u8>, from: u64, to: u64, mut q: Waiting, mut known: Vec<u64>) {
+    let i = from
+    while i < to {
+        if out[i + 3] != 0 {
+            let old = out[i].to_u32() | out[i + 1].to_u32() << 8 | out[i + 2].to_u32() << 16
+            let e = known[colour_slot(old)]
+            if e >> 32 == (old | 0x01000000).to_u64() {
+                out[i] = (e & 255).to_u8()
+                out[i + 1] = ((e >> 8) & 255).to_u8()
+                out[i + 2] = ((e >> 16) & 255).to_u8()
+            } else {
+                q.push(Px { r: unit(out[i]), g: unit(out[i + 1]), b: unit(out[i + 2]), a: 1.0 }, i, 255)
+                if q.at.len() == MOST_WAITING { q.settle(a, mut out, mut known) }
+            }
+        }
+        i = i + 4
+    }
+}
+
+/// `im` with the adjustment on its part `r`, within the selection. The image starts at (ox, oy) of the document.
+priv fn adjusted(a: Adjust, plan: AdjustPlan, im: Image, r: Rect, selection: Option<Mask>, ox: i32, oy: i32) -> Image {
+    let w = im.width.to_u64() * 4
+    let out: Vec<u8> = Vec.with_capacity<u8>(im.pixels.len())
+    let by_colour = plan is .Colour
+    let known: Vec<u64> = Vec.filled<u64>(if by_colour { COLOURS_KEPT } else { 0 }, 0)
+    let q = Waiting { px: [], at: [], share: [] }
+    for y in 0..im.height {
+        let start = y.to_u64() * w
+        // The row is copied just before it changes, while it is in the cache.
+        out.push_bytes(im.pixels[start..start + w])
+        if y < r.y || y >= r.y + r.h { continue }
+        let from = start + r.x.to_u64() * 4
+        let to = from + r.w.to_u64() * 4
+        if selection is .Some(m) {
+            let k = (y + oy).to_u64() * m.width.to_u64() + (r.x + ox).to_u64()
+            selected_row(a, plan, im.pixels, m.data[k..k + r.w.to_u64()], mut out, from, mut q, mut known)
+        } else if by_colour {
+            colour_row(a, mut out, from, to, mut q, mut known)
+        } else {
+            plan_row(plan, mut out[from..to])
+        }
+    }
+    q.settle(a, mut out, mut known)
+    Image { width: im.width, height: im.height, pixels: move out }
+}
+
+/// The same for the pixels from byte `from` on that `shares` selects.
+priv fn selected_row(a: Adjust, plan: AdjustPlan, old: Vec<u8>, shares: [u8], mut out: Vec<u8>, from: u64, mut q: Waiting, mut known: Vec<u64>) {
+    let n = shares.len()
+    let x: u64 = 0
+    while x < n {
+        let c = shares[x]
+        let end = x + 1
+        while end < n && shares[end] == c { end = end + 1 }
+        let i = from + x * 4
+        let to = from + end * 4
+        if c == 255 {
+            if plan is .Colour { colour_row(a, mut out, i, to, mut q, mut known) } else { plan_row(plan, mut out[i..to]) }
+        } else if c > 0 {
+            while i < to {
+                if old[i + 3] != 0 {
+                    q.push(Px { r: unit(old[i]), g: unit(old[i + 1]), b: unit(old[i + 2]), a: 1.0 }, i, c)
+                    if q.at.len() == MOST_WAITING { q.settle(a, mut out, mut known) }
+                }
+                i = i + 4
+            }
+        }
+        x = end
+    }
+}
+
+/// Rows adjusted at a time by their place.
+priv const ADJUST_ROWS: i32 = 512
+
+/// [adjusted] with the formula for every pixel. `r` is in document coordinates here.
+priv fn adjusted_by_place(a: Adjust, l: Layer, r: Rect, selection: Option<Mask>) -> Image {
+    let out = l.image.duplicate()
+    let y0 = r.y
+    while y0 < r.y + r.h {
+        let band = Rect.new(r.x, y0, r.w, std.num.min(ADJUST_ROWS, r.y + r.h - y0))
+        let old = layer_pixels(l, band)
+        let buf = old.slice(0, old.len())
+        apply_adjust(a, mut buf, band)
+        let k: u64 = 0
+        for y in band.y..band.y + band.h {
+            for x in band.x..band.x + band.w {
+                let c = if selection is .Some(m) { unit(m.get(x, y)) } else { 1.0 }
+                let o = old[k]
+                let p = buf[k]
+                k = k + 1
+                if c <= 0.0 || o.a <= 0.0 { continue }
+                out.set(x - l.x, y - l.y, Px { r: lerp(o.r, p.r, c), g: lerp(o.g, p.g, c), b: lerp(o.b, p.b, c), a: o.a }.to_rgba())
+            }
+        }
+        y0 = y0 + ADJUST_ROWS
+    }
+    out
+}
+
+/// Adjustments of one layer that wait for a single pass over its pixels. Each works on the
+/// channels alone, so together they do too.
+pub struct AdjustRun {
+    layer: u64,
+    /// How many wait.
+    steps: u64,
+    /// The first of them, which does the pass when it is the only one.
+    first: AdjustPlan,
+    /// What they make of the 256 greys. Every step rounds these to bytes as it would the pixels.
+    ramp: Vec<u8>,
+}
+
+pub fn AdjustRun.new() -> AdjustRun { AdjustRun { layer: 0, steps: 0, first: AdjustPlan.Flip, ramp: [] } }
+
+priv fn AdjustRun.add(mut run: AdjustRun, layer: u64, move plan: AdjustPlan) {
+    if run.steps == 0 {
+        run.layer = layer
+        run.ramp = [(if k % 4 == 3 { 255 } else { k / 4 }).to_u8() for k in 0..1024]
+    }
+    plan_row(plan, mut run.ramp.view_of_mut())
+    if run.steps == 0 { run.first = move plan }
+    run.steps = run.steps + 1
+}
+
+/// Changes the pixels by the adjustments that wait. Call it before anything else reads or changes the document.
+pub fn Editor.finish_run(mut ed: Editor, mut run: AdjustRun) {
+    if run.steps == 0 { return }
+    let plan = std.mem.replace(mut run.first, AdjustPlan.Flip)
+    if run.steps > 1 {
+        let r: [u32; 256] = [0; 256]
+        let g: [u32; 256] = [0; 256]
+        let b: [u32; 256] = [0; 256]
+        for k in 0..256u64 {
+            r[k] = run.ramp[k * 4].to_u32()
+            g[k] = run.ramp[k * 4 + 1].to_u32() << 8
+            b[k] = run.ramp[k * 4 + 2].to_u32() << 16
+        }
+        plan = AdjustPlan.Tables { r: r, g: g, b: b }
+    }
+    run.steps = 0
+    let i = ed.doc.index_of(run.layer) ?? return
+    plan_row(plan, mut ed.doc.layers[i].image.pixels.view_of_mut())
+}
+
+/// [Editor.adjust] for a batch that needs no history. An adjustment of the channels alone joins `run`
+/// after the same checks, and cannot fail later. Any other finishes the run and changes the pixels now.
+pub fn Editor.adjust_in_run(mut ed: Editor, a: Adjust, mut run: AdjustRun) fails { EditError } {
+    if ed.doc.selection.is_none() && ed.marks.len() == 0 && !ed.can_undo() && !ed.can_redo() {
+        let i = ed.pixel_target()?
+        let plan = plan_adjust(a)
+        if (plan is .Tables { .. } | .Flip) {
+            let bounds = ed.doc.layers[i].bounds()
+            if bounds.is_empty() { return }
+            let id = ed.doc.layers[i].id
+            if run.steps > 0 && run.layer != id { ed.finish_run(mut run) }
+            run.add(id, move plan)
+            ed.touch(bounds)
+            return
+        }
+    }
+    ed.finish_run(mut run)
+    ed.adjust(a)?
+}
+
+/// Changes the pixels of the active layer, within the selection.
+pub fn Editor.adjust(mut ed: Editor, a: Adjust) fails { EditError } {
+    let i = ed.pixel_target()?
+    let l: view Layer = ed.doc.layers[i]
+    let r = l.bounds()
+    if ed.doc.selection is .Some(m) { r = r.intersect(m.bounds()) }
+    if r.is_empty() { return }
+    let plan = plan_adjust(a)
+    let im = if plan is .Place { adjusted_by_place(a, l, r, ed.doc.selection) }
+        else { adjusted(a, plan, l.image, Rect.new(r.x - l.x, r.y - l.y, r.w, r.h), ed.doc.selection, l.x, l.y) }
+    ed.begin(a.name())
+    ed.swap_image(i, move im)
+    ed.commit()
+}

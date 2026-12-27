@@ -1,0 +1,155 @@
+namespace photobleed
+
+fn Canvas.path(v: Canvas, pts: [i32]) needs { Draw } {
+    Draw.start(v.c,pts[0].to_f64(),pts[1].to_f64())
+    for i in 1..pts.len()/2 { Draw.line(v.c,pts[i*2].to_f64(),pts[i*2+1].to_f64()) }
+    Draw.stroke(v.c)
+}
+
+fn Canvas.symbol(v: Canvas, t: Tool, x: i32, y: i32, ink: u32) needs { Graphics } {
+    Draw.save(v.c)
+    Draw.shift(v.c, x.to_f64()+0.5, y.to_f64()+0.5)
+    v.ink(ink)
+    Draw.line_width(v.c,1.65)
+    match t {
+        .Move => {
+            v.path([10,1,10,19])
+            v.path([1,10,19,10])
+            v.path([7,4,10,1,13,4])
+            v.path([7,16,10,19,13,16])
+            v.path([4,7,1,10,4,13])
+            v.path([16,7,19,10,16,13])
+        }
+        .Marquee | .Box => {
+            if t == .Marquee { Draw.dash(v.c,[2.0,3.0],2,0.0) }
+            Draw.rectangle(v.c,2.0,3.0,16.0,14.0)
+            Draw.stroke(v.c)
+        }
+        .Oval | .Ellipse | .Zoom => {
+            if t == .Oval { Draw.dash(v.c,[2.0,3.0],2,0.0) }
+            let r = if t == .Zoom { 6.0 } else { 8.0 }
+            Draw.arc(v.c,r+2.0,r+2.0,r,0.0,6.284)
+            Draw.stroke(v.c)
+            if t == .Zoom { v.path([13,13,19,19]) }
+        }
+        .Lasso => {
+            Draw.arc(v.c,10.0,8.0,7.0,0.0,6.284)
+            Draw.stroke(v.c)
+            v.path([5,12,4,16,8,18,10,15,7,13,5,16,10,19,15,18])
+        }
+        .Wand => {
+            v.path([1,17,13,5,15,7,3,19,1,17])
+            v.path([10,8,12,10])
+            v.path([5,2,5,6])
+            v.path([3,4,7,4])
+            v.path([16,12,16,16])
+            v.path([14,14,18,14])
+            v.path([17,1,17,3])
+        }
+        .Crop => {
+            v.path([5,1,5,15,19,15])
+            v.path([1,5,15,5,15,19])
+            v.path([8,12,18,2])
+        }
+        .Picker => {
+            v.path([3,14,13,4,16,7,6,17,2,18,3,14])
+            v.path([10,2,18,10])
+            v.path([13,4,17,1,19,3,16,7])
+        }
+        .Brush => {
+            v.path([7,11,16,2,19,1,18,4,10,14,7,11])
+            v.path([7,11,4,12,3,16,1,18,6,18,9,16,10,14])
+        }
+        .Eraser => {
+            v.path([2,12,12,2,19,9,10,18,8,18,2,12])
+            v.path([6,8,13,15])
+            v.path([9,18,19,18])
+        }
+        .Bucket => {
+            v.path([1,11,9,3,17,11,9,19,1,11,16,11])
+            v.path([4,1,10,7])
+            Draw.arc(v.c,17.0,16.0,1.8,0.0,6.284)
+            Draw.fill(v.c)
+        }
+        .Gradient => {
+            for i in 0..15 {
+                Cairo.color(v.c,1.0,1.0,1.0,i.to_f64()/15.0)
+                Draw.rectangle(v.c,(i+2).to_f64(),4.0,1.0,12.0)
+                Draw.fill(v.c)
+            }
+            v.ink(ink)
+            v.path([2,4,18,4,18,16,2,16,2,4])
+        }
+        .Type => {
+            v.path([3,6,3,3,17,3,17,6])
+            v.path([10,3,10,18])
+            v.path([7,18,13,18])
+        }
+        .Line => v.path([2,18,18,2])
+        .Hand => v.path([6,18,1,11,3,10,6,12,5,4,7,4,8,9,8,2,10,2,11,9,12,2,14,3,14,10,16,5,18,6,16,16,14,19,7,19,6,18])
+    }
+    Draw.restore(v.c)
+}
+
+fn rail(v: Canvas, mut u: Ui) needs { Graphics } {
+    v.box(0,76,LEFT-1,u.view.h-76-FOOT,PANEL)
+    let step = std.num.min(37,(u.view.h-FOOT-84)/17)
+    let y = 80
+    for t in tools() {
+        let r = engine.Rect.new(6,y,39,step-1)
+        let selected = u.tool == t
+        let over = u.hit(r,.Tool(t),"${t.name()}    ${t.key()}")
+        if selected || over { v.tile(r.x,r.y,r.w,r.h,if selected { ACTIVE } else { HOVER }) }
+        if selected { v.box(0,y+3,3,step-7,BLUE) }
+        v.symbol(t,15,y+(step-21)/2,if selected { LIGHT } else { TEXT })
+        y += step
+    }
+}
+
+fn action(v: Canvas, mut u: Ui, x: i32, y: i32, width: i32, title: str, cmd: str, accent: bool) needs { Graphics } {
+    let hot = u.hit(engine.Rect.new(x,y,width,26),.Command(cmd.clone()),cmd)
+    let fill = if accent { if hot { 0x508effu32 } else { BLUE } } else if hot { HOVER } else { INSET }
+    v.tile(x,y,width,26,fill)
+    v.caption(title,x+9,y+5,width-13,TEXT,accent)
+}
+
+fn options(v: Canvas, mut u: Ui) needs { Graphics } {
+    let w = u.view.w
+    v.box(0,36,w,39,PANEL)
+    v.box(0,75,w,1,BASE)
+    v.symbol(u.tool,16,45,LIGHT)
+    v.caption(u.tool.name(),51,47,105,TEXT,true)
+    v.box(151,44,1,23,EDGE)
+    match u.tool {
+        .Brush | .Eraser => {
+            action(v,mut u,164,42,100,"Size   ${u.size} px","Brush settings",false)
+            action(v,mut u,272,42,119,"Hardness   ${u.hardness}%","Brush settings",false)
+            action(v,mut u,399,42,113,"Opacity   ${u.opacity}%","Brush settings",false)
+            action(v,mut u,520,42,94,"Flow   ${u.flow}%","Brush settings",false)
+            if u.target_mask { v.caption("Mask",620,47,w-744,LIGHT,true) }
+        }
+        .Wand | .Bucket => action(v,mut u,164,42,136,"Tolerance   ${u.tolerance}","Tolerance",false)
+        .Type => {
+            action(v,mut u,164,42,165,u.font,"Font family",false)
+            action(v,mut u,338,42,94,"${u.type_size} px","Type size",false)
+        }
+        .Line | .Box | .Ellipse => {
+            if u.tool != .Line { action(v,mut u,164,42,92,if u.outline { "Outline" } else { "Filled" },"Toggle fill",false) }
+            if u.tool == .Line || u.outline { action(v,mut u,263,42,125,"Width   ${u.size} px","Brush settings",false) }
+        }
+        .Gradient => {
+            action(v,mut u,164,42,86,if u.radial { "Radial" } else { "Linear" },"Gradient style",false)
+            action(v,mut u,258,42,115,"Opacity   ${u.opacity}%","Brush settings",false)
+        }
+        .Marquee | .Oval | .Lasso => {
+            action(v,mut u,164,42,84,"Deselect","Deselect",false)
+            action(v,mut u,256,42,100,"Feather…","Feather…",false)
+            action(v,mut u,364,42,140,"Crop to selection","Crop to selection",false)
+        }
+        .Move => action(v,mut u,164,42,132,"Transform…","Transform…",false)
+        .Crop => action(v,mut u,164,42,146,"Crop to selection","Crop to selection",false)
+        _ => v.text(u.tool.hint(),165,47,w-310,MUTED)
+    }
+    action(v,mut u,w-124,42,53,"Fit","Fit image",false)
+    action(v,mut u,w-64,42,56,"100%","Actual pixels",false)
+}

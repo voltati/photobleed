@@ -1,0 +1,237 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft 0766dece, crates/automation/src/{headless,rpc}.rs.
+namespace photobleed.cli
+
+struct ServeDoc {
+    ed: photobleed.engine.Editor
+    revision: u64 = 1
+    saved: u64 = 1
+    peak: u64
+    path: Option<str> = .None
+}
+
+struct ServeSession {
+    docs: Vec<ServeDoc>
+    active: u64 = 0
+    registry: Vec<Spec>
+    clipboard: Option<photobleed.engine.Clip> = .None
+}
+
+fn ServeSession.new() -> ServeSession { ServeSession { docs: [], registry: move commands() } }
+
+priv const NEW_PARAMS: str = "name width height mode depth resolution background backgroundColor"
+priv const SOURCE_PIXELS: u64 = 67108864
+
+// Reserve each open document's largest canvas, since undo or redo may
+// restore any prior size. This budget counts canvas area, not layer bytes.
+priv fn serve_reserve(s: ServeSession, width: i32, height: i32, previous: u64) -> u64 fails { Problem } {
+    if !photobleed.engine.valid_size(width, height) { fail .Invalid("Invalid canvas size.") }
+    if previous == 0 && s.docs.len() >= 64 { fail .Invalid("Close a document first. The session holds up to 64 documents.") }
+    let peak = std.num.max(previous, width.to_u64() * height.to_u64())
+    let pixels = peak - previous
+    for entry in s.docs { pixels += entry.peak }
+    if pixels > SOURCE_PIXELS { fail .Invalid("The session exceeds the canvas pixel limit.") }
+    peak
+}
+
+priv fn serve_resize(s: ServeSession, step: Step) -> u64 fails { Problem } {
+    let entry: view ServeDoc = s.docs[s.active]
+    let d: view photobleed.engine.Document = entry.ed.doc
+    let p: view std.json.Value = step.params
+    let (w, h) = match step.id {
+        "image.imageSize" => resize_dimensions(d, p)?
+        "image.canvasSize" => {
+            let relative = boolean(p, "relative", false)?
+            let x = if relative { d.width } else { 0 }
+            let y = if relative { d.height } else { 0 }
+            (integer(p, "width", d.width - x, -30000, 30000)? + x, integer(p, "height", d.height - y, -30000, 30000)? + y)
+        }
+        "image.crop" if p.len() != 0 => { let r = rectangle(p)?; (r.w, r.h) }
+        _ => return entry.peak
+    }
+    serve_reserve(s, w, h, entry.peak)?
+}
+
+priv fn serve_new(mut s: ServeSession, p: std.json.Value) -> str fails { Problem } {
+    check_keys("doc.new", p, NEW_PARAMS)?
+    let peak = serve_reserve(s, integer(p, "width", 1920, 1, 30000)?, integer(p, "height", 1080, 1, 30000)?, 0)?
+    let doc = new_document(p)?
+    s.active = s.docs.len()
+    s.docs.push(move ServeDoc { peak, ed: move photobleed.engine.Editor.new(move doc) })
+    "{\"document\":${s.active}}"
+}
+
+priv fn serve_index(s: ServeSession, p: std.json.Value, required: bool) -> u64 fails { Problem } {
+    let v = p.get("index") ?? std.json.Value.Null
+    let i = if v.is_null() {
+        if required { fail .Invalid("doc.select needs index.") }
+        if s.docs.len() == 0 { fail .Invalid("no document open") }
+        s.active
+    } else { v.as_u64() ?? fail .Invalid("index must be a non-negative integer.") }
+    if i >= s.docs.len() { fail .Invalid("Document index out of range.") }
+    i
+}
+
+@derive(std.Json)
+priv struct ServeInfo { index: u64, name: str, width: i32, height: i32, dirty: bool, revision: u64, path: Option<str> }
+
+priv fn serve_list(s: ServeSession) -> str {
+    let items = Vec.new<ServeInfo>()
+    for entry in s.docs {
+        let d: view photobleed.engine.Document = entry.ed.doc
+        let info = ServeInfo { index: items.len(), name: d.name.clone(), width: d.width, height: d.height,
+            dirty: entry.revision != entry.saved, revision: entry.revision, path: entry.path.clone() }
+        items.push(move info)
+    }
+    let active = if items.len() == 0 { "null" } else { "${s.active}" }
+    "{\"active\":$active,\"documents\":${std.json.encode(items)},\"foreground\":[0,0,0,1],\"background\":[1,1,1,1]}"
+}
+
+@derive(std.Json)
+priv struct ServeSpec { id: str, params: str, enabled: bool, needsDocument: bool, disabledReason: Option<str> }
+
+priv fn serve_commands(s: ServeSession, p: std.json.Value) -> str fails { Problem } {
+    check_keys("engine.commands", p, "filter")?
+    let needle = std.text.ascii_lower_str(string(p, "filter", "")?)
+    let results = Vec.new<ServeSpec>()
+    if "file.new".contains(needle) {
+        results.push(move ServeSpec { id: "file.new", params: NEW_PARAMS, enabled: true, needsDocument: false, disabledReason: .None })
+    }
+    for spec in s.registry {
+        if !std.text.ascii_lower_str(spec.id).contains(needle) { continue }
+        let why: Option<str> = .None
+        if s.docs.len() == 0 { why = .Some("no document open") }
+        else if spec.id == "edit.undo" && !s.docs[s.active].ed.can_undo() { why = .Some("nothing to undo") }
+        else if spec.id == "edit.redo" && !s.docs[s.active].ed.can_redo() { why = .Some("nothing to redo") }
+        else if spec.id == "edit.paste" && s.clipboard.is_none() { why = .Some("clipboard is empty") }
+        results.push(move ServeSpec { id: spec.id.clone(), params: spec.params.clone(), enabled: why.is_none(), needsDocument: true, disabledReason: move why })
+    }
+    std.json.encode(results)
+}
+
+fn serve_params(p: std.json.Value) -> std.json.Value fails { Problem } {
+    let params = p.get("params") ?? std.json.Value.Null
+    if params.is_null() { return object("{}")? }
+    if !params.is_object() { fail .Invalid("params must be an object.") }
+    params
+}
+
+priv fn serve_dispatch(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, step: Step) -> str fails { Problem } {
+    try { dispatch(mut ed, mut clipboard, step.id, step.params)? } catch {
+        Problem.Invalid(reason) | Problem.Usage(reason) => fail .Invalid(reason.clone())
+        e => fail .Invalid(e.message())
+    }
+}
+
+fn serve_execute(mut s: ServeSession, p: std.json.Value) -> str fails { Problem } {
+    check_keys("engine.execute", p, "command params wait")?
+    let id = string(p, "command", "")?
+    if id == "" { fail .Invalid("engine.execute needs command.") }
+    if !boolean(p, "wait", true)? { fail .Invalid("Background jobs are unavailable. Use wait: true.") }
+    let params = serve_params(p)?
+    if id == "file.new" { return serve_new(mut s, params)? }
+    let step = Step { id: id.clone(), params: move params }
+    validate(step, s.registry)?
+    if s.docs.len() == 0 { fail .Invalid("no document open") }
+    let i = s.active
+    let peak = serve_resize(s, step)?
+    // Editor revision counts repaints, including rollback. Only a completed
+    // command advances the revision a client can inspect or save.
+    let before = s.docs[i].ed.revision
+    let dpi = s.docs[i].ed.doc.dpi
+    let result = serve_dispatch(mut s.docs[i].ed, mut s.clipboard, step)?
+    if s.docs[i].ed.revision != before || s.docs[i].ed.doc.dpi != dpi { s.docs[i].revision += 1 }
+    s.docs[i].peak = peak
+    result
+}
+
+priv fn serve_open(mut s: ServeSession, roots: ServeRoots, p: std.json.Value) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    check_keys("doc.open", p, "path")?
+    let name = serve_name(p)?
+    let bytes = serve_read(roots, name)?
+    let loaded = try { photobleed.formats.decode_bytes(bytes, name)? } catch { e => fail .Invalid(photobleed.formats.describe(e)) }
+    let peak = serve_reserve(s, loaded.doc.width, loaded.doc.height, 0)?
+    let index = s.docs.len()
+    let reply = "{\"index\":$index,\"name\":${std.json.encode(loaded.doc.name)},\"width\":${loaded.doc.width},\"height\":${loaded.doc.height},\"layers\":${loaded.doc.layers.len()},\"warnings\":${std.json.encode(loaded.dropped)},\"documentFonts\":[]}"
+    s.docs.push(move ServeDoc { peak, ed: move photobleed.engine.Editor.new(move loaded.doc), path: .Some(move name) })
+    s.active = index
+    reply
+}
+
+priv fn serve_save(mut s: ServeSession, roots: ServeRoots, p: std.json.Value) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    check_keys("doc.save", p, "index path format quality")?
+    let i = serve_index(s, p, false)?
+    let name = serve_name(p)?
+    if roots.write.is_none() { fail .Invalid("No automation write root was granted.") }
+    let ext = std.text.ascii_lower_str(string(p, "format", photobleed.formats.extension(name))?)
+    let quality = integer(p, "quality", 0, 1, 100)?
+    let bytes = try { photobleed.formats.encode_bytes(s.docs[i].ed.doc, ext, quality)? } catch {
+        e => fail .Invalid(photobleed.formats.describe(e))
+    }
+    serve_write(roots, name, bytes)?
+    let warnings = Vec.new<str>()
+    if ext == "pbleed" {
+        s.docs[i].saved = s.docs[i].revision
+        s.docs[i].path = .Some(name.clone())
+    } else if ext == "ora" {
+        warnings.push("OpenRaster applies pixel masks and combines fill with opacity. It omits the selection.")
+    } else if ext == "psd" || ext == "pcraft" {
+        warnings.push("Interchange export may omit document properties. Save .pbleed to keep the editable document.")
+    } else { warnings.push("Flat export contains only the visible composite.") }
+    "{\"path\":${std.json.encode(name)},\"warnings\":${std.json.encode(warnings)}}"
+}
+
+priv fn serve_render(s: ServeSession, roots: ServeRoots, p: std.json.Value) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    check_keys("doc.render", p, "index path maxSide")?
+    let i = serve_index(s, p, false)?
+    let path = if p.get_view("path") is .Some(v) && !v.is_null() { serve_name(p)? } else { "" }
+    if path != "" && roots.write.is_none() { fail .Invalid("No automation write root was granted.") }
+    let side = integer(p, "maxSide", 1024, 0, 2048)?
+    let d: view photobleed.engine.Document = s.docs[i].ed.doc
+    let longest = std.num.max(d.width, d.height)
+    if d.width.to_u64() * d.height.to_u64() > SOURCE_PIXELS || (side == 0 && longest > 2048) { fail .Invalid("Preview dimensions exceed the render limit.") }
+    let im = if side == 0 || side >= longest { d.composite() } else { photobleed.engine.thumbnail(d.composite(), side) }
+    let png = photobleed.formats.write_raster(move im, "png", 0) ?? fail .Invalid("Cannot encode this preview.")
+    if png.len() > 5242880 { fail .Invalid("PNG preview exceeds 5 MiB.") }
+    if path != "" {
+        serve_write(roots, path, png)?
+        return "{\"path\":${std.json.encode(path)},\"bytes\":${png.len()}}"
+    }
+    let text: str = "{\"mime\":\"image/png\",\"base64\":\""
+    std.enc.push_base64(mut text, png, png.len(), .Standard)
+    text.push("\"}")
+    text
+}
+
+fn serve_method(mut s: ServeSession, roots: ServeRoots, method: str, p: std.json.Value) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    match method {
+        "methods" => "[\"engine.execute\",\"engine.commands\",\"session.list\",\"doc.new\",\"doc.open\",\"doc.save\",\"doc.inspect\",\"doc.render\",\"doc.select\",\"doc.close\",\"batch\",\"methods\"]"
+        "engine.execute" => serve_execute(mut s, p)?
+        "engine.commands" => serve_commands(s, p)?
+        "doc.new" => serve_new(mut s, p)?
+        "doc.open" => serve_open(mut s, roots, p)?
+        "doc.save" => serve_save(mut s, roots, p)?
+        "doc.render" => serve_render(s, roots, p)?
+        "doc.inspect" => {
+            check_keys(method, p, "index")?
+            let i = serve_index(s, p, false)?
+            inspect(s.docs[i].ed.doc)
+        }
+        "session.list" => serve_list(s)
+        "doc.select" => {
+            check_keys(method, p, "index")?
+            s.active = serve_index(s, p, true)?
+            serve_list(s)
+        }
+        "doc.close" => {
+            check_keys(method, p, "index")?
+            let i = serve_index(s, p, false)?
+            let _ = s.docs.remove(i) ?? fail .Invalid("Invalid document index.")
+            if s.active > i || (s.active >= s.docs.len() && s.active > 0) { s.active -= 1 }
+            serve_list(s)
+        }
+        "batch" => fail .Invalid("nested batch")
+        _ => fail .Invalid("Unknown method. Try methods.")
+    }
+}

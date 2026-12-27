@@ -1,0 +1,106 @@
+namespace photobleed.formats
+
+// Each worker has a fresh raw deflater, so it never references an earlier
+// part's dictionary. FLUSH emits a byte-aligned nonfinal block. INPUT_AT_END
+// sets the final bit only on the last part. GLib returns CONVERTED while
+// there's more output, then FLUSHED (3) or FINISHED (2).
+priv fn deflate_part(input: u64, last: bool) -> u64 needs { Codec } {
+    let n = 0u64
+    let src = Codec.bytes_data(input, mut n)
+    if src == 0 || n == 0 { return 0 }
+    let c = Codec.raw_compressor(2, 1)
+    if c == 0 { return 0 }
+    defer Codec.release(c)
+    let cap = n + n / 64 + 256
+    let dst = Codec.allocate(cap)
+    if dst == 0 { return 0 }
+    let pos = 0u64
+    let size = 0u64
+    while size < cap {
+        let used = 0u64
+        let made = 0u64
+        let result = Codec.convert(c, src + pos, n - pos, dst + size, cap - size,
+            if last { 1 } else { 2 }, mut used, mut made, 0)
+        if used > n - pos || made > cap - size { break }
+        pos += used
+        size += made
+        if result == (if last { 2 } else { 3 }) && pos == n && size != 0 {
+            return Codec.bytes_take(dst, size)
+        }
+        if result != 1 || (used == 0 && made == 0) { break }
+    }
+    Codec.free(dst)
+    0
+}
+
+@c_fn("photobleed_png_part")
+pub fn png_part(input: u64) -> u64 {
+    provide { Codec } {
+        defer Codec.bytes_release(input)
+        deflate_part(input, false)
+    }
+}
+
+priv fn png_workers(n: u64) -> u64 needs { Codec } {
+    // Limit both the number of threads and extra memory. Large documents
+    // use the serial path, which writes directly into the final buffer.
+    if n < 1048576 || n > 33554432 { return 1 }
+    // CPU affinity can change the part boundaries and compressed bytes.
+    // Decoded pixels stay identical across worker counts.
+    let mask = Vec.filled(128, 0u8)
+    if Codec.affinity(0, mask.len(), mut mask.view_of_mut()) != 0 { return 1 }
+    let count = 0u64
+    for byte in mask { count += byte.popcount().to_u64() }
+    std.num.min(8u64, std.num.min(count, n / 524288))
+}
+
+priv fn release_parts(parts: Vec<u64>) needs { Codec } {
+    for b in parts { if b != 0 { Codec.bytes_release(b) } }
+}
+
+// Reserve 41 bytes before the zlib stream and 16 after it for PNG framing.
+// An empty result asks the caller to retry with the serial compressor.
+fn parallel_png(raw: [u8]) -> Vec<u8> needs { Codec } {
+    let count = png_workers(raw.len())
+    if count < 2 { return [] }
+    // Workers borrow disjoint views. Keep the immutable scanlines alive
+    // until every successful spawn has been joined, even on a failed start.
+    defer keep(raw)
+    let threads = Vec.with_capacity<u64>(count)
+    let parts = Vec.filled(count, 0u64)
+    let last = count - 1
+    for i in 0u64..last {
+        let input = Codec.bytes_view(raw[i * raw.len() / count..(i + 1) * raw.len() / count])
+        let t = Codec.spawn(c"png", Codec.png_worker().raw(), input, 0)
+        if t == 0 {
+            Codec.bytes_release(input)
+            break
+        }
+        threads.push(t)
+    }
+    if threads.len() == last {
+        let input = Codec.bytes_view(raw[last * raw.len() / count..])
+        parts[last] = deflate_part(input, true)
+        Codec.bytes_release(input)
+    }
+    for i in 0u64..threads.len() { parts[i] = Codec.join(threads[i]) }
+    defer release_parts(parts)
+    let size = 0u64
+    for b in parts {
+        if b == 0 { return [] }
+        let n = 0u64
+        if Codec.bytes_data(b, mut n) == 0 || n == 0 || n > BYTE_LIMIT - 63 - size { return [] }
+        size += n
+    }
+    let out = Vec.filled(size + 63, 0u8)
+    out.put_u16_be(41, 0x7801)
+    let pos = 43u64
+    for b in parts {
+        let n = 0u64
+        let p = Codec.bytes_data(b, mut n)
+        let _ = Codec.copy(mut out.slice_mut(pos, pos + n), p, n)
+        pos += n
+    }
+    out.put_u32_be(pos, Codec.adler32(1, raw))
+    out
+}

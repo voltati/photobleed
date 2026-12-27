@@ -1,0 +1,156 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported from PhotoCraft 0766dece, crates/io/src/ora.rs.
+namespace photobleed.formats
+
+// Only explicit export may bake an enabled mask into the PNG.
+fn check_ora_save(doc: photobleed.engine.Document) fails { Error } {
+    if doc.selection.is_some() { fail .Unsupported("OpenRaster cannot save the selection. Save as .pcraft or deselect first.") }
+    for l in doc.layers {
+        if l.fill != 1.0 { fail .Unsupported("OpenRaster cannot save separate fill opacity. Save as .pcraft or export a copy.") }
+        if l.mask.is_some() { fail .Unsupported("OpenRaster export applies masks to pixels. Save as .pcraft to keep masks editable.") }
+    }
+}
+
+priv fn ora_check(doc: photobleed.engine.Document) fails { Error } {
+    check_size(doc.width, doc.height)?
+    if !(doc.dpi > 0.0 && doc.dpi < 1000000.0) || doc.layers.len() > ORA_NODES { fail .Size }
+    let ids: Map<u64, bool> = Map.new()
+    let remaining = BYTE_LIMIT
+    let i = doc.layers.len()
+    while i > 0 {
+        i -= 1
+        let l: view photobleed.engine.Layer = doc.layers[i]
+        // A group must sit above every child. This also rules out cycles.
+        if l.id == 0 || ids.contains(l.id) || (l.parent != 0 && ids.lookup(l.parent) != .Some(true)) { fail .Corrupt }
+        ids.put(l.id, l.is_group())
+        if l.name.len() > 65535 || l.x.to_i64().abs() > 10000000 || l.y.to_i64().abs() > 10000000 { fail .Size }
+        if !(l.opacity >= 0.0 && l.opacity <= 1.0) { fail .Corrupt }
+        if l.clipped { fail .Unsupported("OpenRaster cannot keep clipping masks.") }
+        if !(l.fill >= 0.0 && l.fill <= 1.0) { fail .Corrupt }
+        // In these modes the blend formula itself depends on fill.
+        if l.fill != 1.0 {
+            match l.blend {
+                .ColorBurn | .LinearBurn | .ColorDodge | .LinearDodge | .VividLight | .LinearLight | .HardMix | .Difference | .PassThrough =>
+                    fail .Unsupported("OpenRaster cannot reproduce this blend with reduced fill opacity.")
+                _ => {}
+            }
+        }
+        if l.is_group() {
+            if l.mask.is_some() { fail .Unsupported("OpenRaster cannot keep group masks.") }
+            continue
+        }
+        if !l.is_pixel() { fail .Unsupported("OpenRaster cannot keep adjustment layers. Save as .pcraft.") }
+        if l.blend == .PassThrough { fail .Corrupt }
+        if l.mask is .Some(m) {
+            if !l.mask_enabled { fail .Unsupported("OpenRaster cannot keep disabled masks.") }
+            if m.width != doc.width || m.height != doc.height || m.data.len() != doc.width.to_u64() * doc.height.to_u64() { fail .Corrupt }
+        }
+        if l.image.width != 0 || l.image.height != 0 { check_size(l.image.width, l.image.height)? }
+        if l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
+        let size = std.num.max(l.image.pixels.len(), 4u64)
+        if size > remaining { fail .Size }
+        remaining -= size
+    }
+}
+
+priv struct OraWriter {
+    archive: zip.Archive
+    stack: std.bytes.Bytes
+    next: u64 = 0
+    remaining: u64 = BYTE_LIMIT
+}
+
+priv fn OraWriter.add(mut out: OraWriter, path: str, data: [u8]) fails { Error } {
+    let n = data.len() + 76 + 2 * path.len()
+    if n > out.remaining { fail .Size }
+    out.remaining -= n
+    out.archive.put(path, data, .Stored) ?? fail .Encode
+}
+
+// Use document coordinates for masks. Erase RGB beneath zero alpha so the
+// exported PNG cannot reveal hidden pixels when its alpha channel is removed.
+priv fn ora_pixels(layer: photobleed.engine.Layer) -> photobleed.engine.Image {
+    let im = layer.image.duplicate()
+    let at = 0u64
+    for y in 0..im.height {
+        for x in 0..im.width {
+            let coverage = if layer.mask is .Some(m) { m.at(layer.x + x, layer.y + y).to_f32() / 255.0 } else { 1.0 }
+            let alpha = im.pixels[at + 3].to_f32() * coverage * layer.fill
+            im.pixels[at + 3] = (alpha + 0.5).to_u8()
+            if im.pixels[at + 3] == 0 {
+                im.pixels[at] = 0
+                im.pixels[at + 1] = 0
+                im.pixels[at + 2] = 0
+            }
+            at += 4
+        }
+    }
+    im
+}
+
+priv fn ora_png(mut out: OraWriter, l: photobleed.engine.Layer) needs { Codec } fails { Error } {
+    let im = ora_pixels(l)
+    let r = im.content_bounds()
+    let x = if r.is_empty() { 0 } else { l.x + r.x }
+    let y = if r.is_empty() { 0 } else { l.y + r.y }
+    if x.to_i64().abs() > 10000000 || y.to_i64().abs() > 10000000 { fail .Size }
+    let pixels = if r.is_empty() { photobleed.engine.Image.new(1, 1) }
+        else if r.w == im.width && r.h == im.height { move im }
+        else { im.cropped(r) }
+    let src = "data/layer${out.next}.png"
+    out.next += 1
+    let png = write_raster(move pixels, "png", 0)?
+    out.add(src, png)?
+    out.stack.push_str(" src=\"$src\" x=\"$x\" y=\"$y\"/>")
+}
+
+priv fn ora_write_layers(mut out: OraWriter, doc: photobleed.engine.Document, parent: u64, depth: u64) needs { Codec } fails { Error } {
+    if depth > ORA_DEPTH { fail .Size }
+    let i = doc.layers.len()
+    while i > 0 {
+        i -= 1
+        let l: view photobleed.engine.Layer = doc.layers[i]
+        if l.parent != parent { continue }
+        let tag_name = if l.is_group() { "stack" } else { "layer" }
+        let visible = if l.visible { "visible" } else { "hidden" }
+        let op = ora_op(l.blend)?
+        let opacity = if l.is_group() { l.opacity * l.fill } else { l.opacity }
+        out.stack.push_str("<$tag_name name=\"")
+        let start = out.stack.len()
+        xml.escape_attr(mut out.stack, l.name)
+        // The XML escaper omits illegal control characters. Reject a lossy name.
+        if xml.decode(out.stack.view_of()[start..]) != l.name { fail .Unsupported("a layer name contains invalid XML characters") }
+        out.stack.push_str("\" visibility=\"$visible\" opacity=\"$opacity\" composite-op=\"$op\"")
+        if l.id == doc.active { out.stack.push_str(" selected=\"true\"") }
+        if l.locked { out.stack.push_str(" edit-locked=\"true\"") }
+        if i == 0 && parent == 0 && l.is_pixel() && l.name == "Background" { out.stack.push_str(" alpha-preserve=\"true\"") }
+        if out.stack.len() > ORA_XML_LIMIT { fail .Size }
+        if l.is_group() {
+            let isolation = if l.blend == .PassThrough { "auto" } else { "isolate" }
+            out.stack.push_str(" isolation=\"$isolation\">")
+            ora_write_layers(mut out, doc, l.id, depth + 1)?
+            out.stack.push_str("</stack>")
+        } else { ora_png(mut out, l)? }
+    }
+}
+
+fn encode_ora(doc: photobleed.engine.Document) -> Vec<u8> needs { Codec } fails { Error } {
+    ora_check(doc)?
+    let out = OraWriter { archive: zip.Archive.new(), stack: std.bytes.Bytes.new() }
+    out.add("mimetype", b"image/openraster")?
+    out.stack.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.stack.push_str("<image version=\"0.0.6\" w=\"${doc.width}\" h=\"${doc.height}\" xres=\"${doc.dpi}\" yres=\"${doc.dpi}\"><stack>")
+    ora_write_layers(mut out, doc, 0, 1)?
+    out.stack.push_str("</stack></image>\n")
+    if out.stack.len() > ORA_XML_LIMIT { fail .Size }
+    let stack = std.bytes.Bytes.new()
+    std.mem.swap(mut stack, mut out.stack)
+    out.add("stack.xml", stack.view_of())?
+    let merged = doc.composite()
+    let thumb = photobleed.engine.thumbnail(merged, 256)
+    out.add("mergedimage.png", write_raster(move merged, "png", 0)?)?
+    out.add("Thumbnails/thumbnail.png", write_raster(move thumb, "png", 0)?)?
+    if out.remaining < 22 { fail .Size }
+    out.archive.to_bytes()
+}

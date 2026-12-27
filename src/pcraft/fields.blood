@@ -1,0 +1,108 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/format.
+// Typed access to the parsed manifest. Every wrong or missing field is `Corrupt` and names itself.
+namespace photobleed.pcraft
+
+priv fn bad(key: str) -> Error { Error.Corrupt { what: "manifest field \"$key\" is missing or wrong" } }
+
+priv fn field(v: std.json.Value, key: str) -> view std.json.Value fails { Error } {
+    let .Some(found) = v.get_view(key) else { fail bad(key) }
+    found
+}
+
+/// `.None` when the field is absent or null.
+priv fn optional(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool { optional(v, key) is .Some(_) }
+
+/// Absent, null, "" , [] and {} all count as empty.
+priv fn is_filled(v: std.json.Value, key: str) -> bool {
+    if optional(v, key) is .Some(found) {
+        if found.is_array() || found.is_object() || found.is_str() { found.len() > 0 } else { true }
+    } else { false }
+}
+
+priv fn list(v: std.json.Value, key: str) -> view std.json.Value fails { Error } {
+    let found = field(v, key)?
+    if !found.is_array() { fail bad(key) }
+    found
+}
+
+priv fn text(v: std.json.Value, key: str) -> str fails { Error } {
+    let .Some(s) = field(v, key)?.as_str() else { fail bad(key) }
+    s
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool fails { Error } {
+    let .Some(b) = field(v, key)?.as_bool() else { fail bad(key) }
+    b
+}
+
+priv fn flag_or(v: std.json.Value, key: str, other: bool) -> bool fails { Error } {
+    if v.get_view(key) is .None { other } else { flag(v, key)? }
+}
+
+priv fn whole(v: std.json.Value, key: str) -> u64 fails { Error } {
+    let .Some(n) = field(v, key)?.as_u64() else { fail bad(key) }
+    n
+}
+
+priv fn signed(v: std.json.Value, key: str) -> i64 fails { Error } {
+    let .Some(n) = field(v, key)?.as_i64() else { fail bad(key) }
+    n
+}
+
+/// A finite number that fits an f32.
+priv fn as_number(v: std.json.Value, key: str) -> f32 fails { Error } {
+    let .Some(n) = v.as_f64() else { fail bad(key) }
+    let f = n.to_f32()
+    if !(f.abs() <= 3.4028235e38) { fail bad(key) }
+    f
+}
+
+priv fn number(v: std.json.Value, key: str) -> f32 fails { Error } { as_number(field(v, key)?, key)? }
+
+priv fn number_or(v: std.json.Value, key: str, other: f32) -> f32 fails { Error } {
+    if v.get_view(key) is .None { other } else { number(v, key)? }
+}
+
+/// An array of exactly `count` numbers.
+priv fn as_numbers(v: std.json.Value, key: str, count: u64) -> Vec<f32> fails { Error } {
+    if !v.is_array() || v.len() != count { fail bad(key) }
+    let out: Vec<f32> = []
+    for i in 0..count {
+        let .Some(item) = v.at_view(i) else { fail bad(key) }
+        out.push(as_number(item, key)?)
+    }
+    out
+}
+
+priv fn numbers(v: std.json.Value, key: str, count: u64) -> Vec<f32> fails { Error } { as_numbers(field(v, key)?, key, count)? }
+
+/// Refuses JSON whose tree would be too deep or too big before building it.
+priv fn preflight(json: [u8], limits: Limits) fails { Error } {
+    if json.len() > limits.manifest_bytes { fail Error.TooLarge { what: "its manifest" } }
+    let depth: u64 = 0
+    let items: u64 = 0
+    let quoted = false
+    let escaped = false
+    for b in json {
+        if quoted {
+            if escaped { escaped = false }
+            else if b == '\\' { escaped = true }
+            else if b == '"' { quoted = false }
+        } else if b == '"' { quoted = true }
+        else if b == '[' || b == '{' {
+            depth = depth + 1
+            items = items + 1
+            if depth > MAX_JSON_DEPTH { fail Error.TooLarge { what: "its layers are nested too deep" } }
+        } else if b == ']' || b == '}' {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == ',' { items = items + 1 }
+    }
+    if items > limits.manifest_items { fail Error.TooLarge { what: "its manifest has too many entries" } }
+}

@@ -1,0 +1,233 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Behaviour follows storytold/photocraft 0766dece: crates/engine-core/src/cmd/transform_cmds.rs and image_cmds.rs.
+// Layer masks reach past the canvas: values of their own there (`beyond`) and one value for the rest (`outside`).
+namespace photobleed.engine
+
+/// The layer mask's value at any document position.
+pub fn Mask.at(m: Mask, x: i32, y: i32) -> u8 {
+    if x >= 0 && y >= 0 && x < m.width && y < m.height { return m.data[y.to_u64() * m.width.to_u64() + x.to_u64()] }
+    if m.beyond is .Some(p) { return p.value(x, y, m.outside) }
+    m.outside
+}
+
+/// True when the mask holds values past the canvas that a canvas sized copy would lose.
+pub fn Mask.spills(m: Mask) -> bool { m.beyond is .Some(_) }
+
+priv fn MaskPart.value(p: MaskPart, x: i32, y: i32, other: u8) -> u8 {
+    let r = p.rect
+    if x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h { return other }
+    p.data[(y - r.y).to_u64() * r.w.to_u64() + (x - r.x).to_u64()]
+}
+
+priv fn Mask.canvas(m: Mask) -> Rect { Rect.new(0, 0, m.width, m.height) }
+
+/// Drops a `beyond` that is no valid part, as a caller may have made it.
+fn Mask.checked(move m: Mask) -> Mask {
+    let good = if m.beyond is .Some(p) {
+        valid_size(p.rect.w, p.rect.h) && p.data.len() == p.rect.w.to_u64() * p.rect.h.to_u64() && p.rect.x == coord(p.rect.x) && p.rect.y == coord(p.rect.y)
+    } else { true }
+    if !good { m.beyond = .None }
+    m
+}
+
+/// Whether both hold the same values past the canvas, and have one size.
+fn Mask.same_frame(a: Mask, b: Mask) -> bool {
+    if a.width != b.width || a.height != b.height || a.outside != b.outside { return false }
+    if a.beyond is .Some(p) {
+        if b.beyond is .Some(q) { return p.rect == q.rect && p.data == q.data }
+        return false
+    }
+    b.beyond is .None
+}
+
+/// The mask's own parts, moved by (dx, dy): what lies past the canvas and then the canvas.
+fn Mask.parts(m: Mask, dx: i32, dy: i32) -> Vec<MaskPart> {
+    let out: Vec<MaskPart> = []
+    if m.beyond is .Some(p) { out.push(MaskPart { rect: Rect.new(p.rect.x + dx, p.rect.y + dy, p.rect.w, p.rect.h), data: p.data.clone() }) }
+    out.push(MaskPart { rect: Rect.new(dx, dy, m.width, m.height), data: m.data.clone() })
+    out
+}
+
+/// Grows `box` over the values of `p` that differ from `outside` and lie past `canvas`.
+priv fn spill_box(box: Rect, p: MaskPart, canvas: Rect, outside: u8) -> Rect {
+    let out = box
+    let r = p.rect
+    let k: u64 = 0
+    for y in r.y..r.y + r.h {
+        let inside = y >= canvas.y && y < canvas.y + canvas.h
+        for x in r.x..r.x + r.w {
+            if p.data[k] != outside && !(inside && x >= canvas.x && x < canvas.x + canvas.w) { out = out.union(Rect.new(x, y, 1, 1)) }
+            k = k + 1
+        }
+    }
+    out
+}
+
+/// Copies `p` where it lies over `to`, an area with the values `data`.
+priv fn lay_part(mut data: Vec<u8>, to: Rect, p: MaskPart) {
+    let r = p.rect.intersect(to)
+    for y in r.y..r.y + r.h {
+        let from = (y - p.rect.y).to_u64() * p.rect.w.to_u64() + (r.x - p.rect.x).to_u64()
+        copy_bytes(mut data, (y - to.y).to_u64() * to.w.to_u64() + (r.x - to.x).to_u64(), p.data, from, r.w.to_u64())
+    }
+}
+
+/// A mask of `w` x `h` from parts, the later ones over the earlier ones, with `outside` elsewhere.
+/// Fails when the values past the canvas span too large an area.
+fn mask_of(w: i32, h: i32, outside: u8, parts: Vec<MaskPart>) -> Mask fails { EditError } {
+    let m = Mask.filled(w, h, outside)
+    let canvas = m.canvas()
+    let box = Rect.new(0, 0, 0, 0)
+    for p in parts {
+        lay_part(mut m.data, canvas, p)
+        box = spill_box(box, p, canvas, outside)
+    }
+    if box.is_empty() { return m }
+    if !valid_size(box.w, box.h) || box.x != coord(box.x) || box.y != coord(box.y) { fail EditError.BadSize }
+    let data = Vec.filled<u8>(box.w.to_u64() * box.h.to_u64(), outside)
+    for p in parts { lay_part(mut data, box, p) }
+    let under = box.intersect(canvas)
+    if !under.is_empty() { lay_part(mut data, box, MaskPart { rect: under, data: Vec.filled<u8>(under.w.to_u64() * under.h.to_u64(), outside) }) }
+    m.beyond = .Some(MaskPart { rect: box, data: move data })
+    m
+}
+
+/// The mask seen from the canvas `r`, given in the present document's coordinates.
+fn Mask.reframed(m: Mask, r: Rect) -> Mask fails { EditError } { mask_of(r.w, r.h, m.outside, m.parts(-r.x, -r.y))? }
+
+/// The box around everything that differs from `outside`.
+fn Mask.content(m: Mask) -> Rect {
+    let nowhere = Rect.new(0, 0, 0, 0)
+    let box = if m.beyond is .Some(p) { p.rect } else { nowhere }
+    let k: u64 = 0
+    for y in 0..m.height {
+        for x in 0..m.width {
+            if m.data[k] != m.outside { box = box.union(Rect.new(x, y, 1, 1)) }
+            k = k + 1
+        }
+    }
+    box
+}
+
+/// The values under `r` as an opaque grey image.
+fn Mask.image_at(m: Mask, r: Rect) -> Image {
+    let im = Image.new(r.w, r.h)
+    let k: u64 = 0
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let v = m.at(x, y)
+            im.pixels[k] = v
+            im.pixels[k + 1] = v
+            im.pixels[k + 2] = v
+            im.pixels[k + 3] = 255
+            k = k + 4
+        }
+    }
+    im
+}
+
+/// `im`, a grey image that lies at `r`, over the mask.
+fn Mask.under(m: Mask, im: Image, r: Rect) -> MaskPart {
+    let data = Vec.filled<u8>(r.w.to_u64() * r.h.to_u64(), 0)
+    let k: u64 = 0
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let a = unit(im.pixels[k * 4 + 3])
+            data[k] = to_byte(unit(im.pixels[k * 4]) * a + unit(m.at(x, y)) * (1.0 - a))
+            k = k + 1
+        }
+    }
+    MaskPart { rect: r, data: move data }
+}
+
+/// Turned with a document of `w` x `h` by `q` quarters clockwise.
+fn Mask.turned_in(m: Mask, q: i32, w: i32, h: i32) -> Mask fails { EditError } {
+    let parts = [
+        MaskPart { rect: turned_rect(p.rect, q, w, h), data: image_mask(part_image(p).turned(q)).data }
+        for p in m.parts(0, 0)
+    ]
+    if q == 2 { mask_of(w, h, m.outside, parts)? } else { mask_of(h, w, m.outside, parts)? }
+}
+
+/// Mirrored with a document of `w` x `h`.
+fn Mask.flipped_in(m: Mask, horizontal: bool, w: i32, h: i32) -> Mask fails { EditError } {
+    let parts = [
+        MaskPart { rect: flipped_rect(p.rect, horizontal, w, h), data: image_mask(part_image(p).flipped(horizontal)).data }
+        for p in m.parts(0, 0)
+    ]
+    mask_of(w, h, m.outside, parts)?
+}
+
+priv fn part_image(p: MaskPart) -> Image { mask_image(Mask { width: p.rect.w, height: p.rect.h, data: p.data.clone() }) }
+
+/// Where `r` lies once its surroundings of `w` x `h` are turned by `q` quarters clockwise.
+fn turned_rect(r: Rect, q: i32, w: i32, h: i32) -> Rect {
+    match q {
+        1 => Rect.new(h - r.y - r.h, r.x, r.h, r.w),
+        2 => Rect.new(w - r.x - r.w, h - r.y - r.h, r.w, r.h),
+        3 => Rect.new(r.y, w - r.x - r.w, r.h, r.w),
+        _ => r,
+    }
+}
+
+fn flipped_rect(r: Rect, horizontal: bool, w: i32, h: i32) -> Rect {
+    if horizontal { Rect.new(w - r.x - r.w, r.y, r.w, r.h) } else { Rect.new(r.x, h - r.y - r.h, r.w, r.h) }
+}
+
+/// Scaled with the document.
+fn Mask.scaled(m: Mask, sx: f64, sy: f64, w: i32, h: i32, method: Resample) -> Mask fails { EditError } {
+    let all = m.canvas()
+    if m.beyond is .Some(p) { all = all.union(p.rect) }
+    let to = if m.spills() { scaled_rect(all, sx, sy) } else { Rect.new(0, 0, w, h) }
+    if !valid_size(all.w, all.h) || !valid_size(to.w, to.h) { fail EditError.BadSize }
+    let data = image_mask(scale_plane(m.image_at(all), all, all, sx, sy, to, method)).data
+    mask_of(w, h, m.outside, [MaskPart { rect: to, data: move data }])?
+}
+
+/// Shows the whole layer, or hides it, with a new mask in place of any it has. The selection stays.
+pub fn Editor.set_mask_all(mut ed: Editor, id: u64, shown: bool) fails { EditError } {
+    let i = ed.find(id)?
+    ed.begin(if ed.doc.layers[i].mask is .Some(_) { "Layer Mask" } else { "Add Layer Mask" })
+    ed.doc.background_to_layer(id)
+    ed.swap_mask(i, .Some(Mask.filled(ed.doc.width, ed.doc.height, if shown { 255 } else { 0 })))
+    ed.doc.layers[i].mask_enabled = true
+    ed.commit()
+}
+
+/// What happens to every mask when the whole document changes.
+enum MaskChange {
+    /// The canvas becomes this part of the document.
+    Frame(Rect),
+    /// Factors across and down, and the new size.
+    Scale(f64, f64, i32, i32, Resample),
+    Turn(i32),
+    Flip(bool),
+}
+
+/// Every layer's mask after `change`, before anything is edited.
+fn Editor.changed_masks(ed: Editor, change: MaskChange) -> Vec<Option<Mask>> fails { EditError } {
+    let w = ed.doc.width
+    let h = ed.doc.height
+    let out: Vec<Option<Mask>> = []
+    for l in ed.doc.layers {
+        if l.mask is .Some(m) {
+            out.push(.Some(match change {
+                .Frame(r) => m.reframed(r)?,
+                .Scale(sx, sy, nw, nh, method) => m.scaled(sx, sy, nw, nh, method)?,
+                .Turn(q) => m.turned_in(q, w, h)?,
+                .Flip(horizontal) => m.flipped_in(horizontal, w, h)?,
+            }))
+        } else { out.push(.None) }
+    }
+    out
+}
+
+/// Puts the masks of [Editor.changed_masks] in, within an operation.
+fn Editor.put_masks(mut ed: Editor, move masks: Vec<Option<Mask>>) {
+    let i: u64 = 0
+    for m in move masks {
+        if m is .Some(_) { ed.swap_mask(i, move m) }
+        i = i + 1
+    }
+}

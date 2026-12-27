@@ -1,0 +1,245 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Based on PhotoCraft 0766dece, crates/io/src/ora/tests.rs.
+namespace photobleed.formats
+
+// Assemble inputs independently of the ORA writer. Exercise deflated entries
+// and multiple references to a single layer image.
+priv fn ora_fixture(stack: str, png: [u8]) -> Vec<u8> fails { Error } {
+    let a = zip.Archive.new()
+    a.put("mimetype", b"image/openraster", .Stored) ?? fail .Encode
+    a.put("stack.xml", stack, .Deflated) ?? fail .Encode
+    if png.len() != 0 { a.put("a.png", png, .Deflated) ?? fail .Encode }
+    a.to_bytes()
+}
+
+test "ORA layout, nested groups, Unicode names and signed offsets round trip" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.with_background(301, 5, photobleed.engine.Rgba.white())?
+        d.dpi = 144.0
+        let child = photobleed.engine.Layer.pixel(" A<&>\"' 水 ", move photobleed.engine.Image.filled(6, 2, photobleed.engine.Rgba.black()), -2, 1)
+        child.parent = 3
+        child.opacity = 0.65
+        child.locked = true
+        child.blend = .LinearLight
+        d.push_layer(move child)
+        let inner = photobleed.engine.Layer.group("Inner")
+        inner.blend = .Multiply
+        inner.parent = 4
+        d.push_layer(move inner)
+        d.push_layer(move photobleed.engine.Layer.group("Outer"))
+        let top = photobleed.engine.Layer.pixel("Top", move photobleed.engine.Image.new(4, 1), 0, 0)
+        top.visible = false
+        d.push_layer(move top)
+        let bytes = encode_ora(d)?
+        assert is_ora(bytes) && tag(bytes, 38, b"image/openraster")
+        let a = zip.Archive.from_bytes(bytes)?
+        let thumb = read_raster(a.bytes("Thumbnails/thumbnail.png", zip.Options.default())?)?
+        assert thumb.width == 256 && thumb.height > 0
+        let merged = read_raster(a.bytes("mergedimage.png", zip.Options.default())?)?
+        assert merged.pixels.view_of() == d.composite().pixels.view_of()
+        let back = decode_ora(bytes)?
+        assert back.layers.len() == 5 && back.dpi == d.dpi
+        assert back.layers[0].name == "Background" && !back.layers[4].visible
+        assert back.layers[1].parent == back.layers[2].id && back.layers[2].parent == back.layers[3].id
+        assert back.layers[2].blend == .Multiply && back.layers[3].blend == .PassThrough
+        assert back.layers[1].name == d.layers[1].name && back.layers[1].locked
+        assert back.layers[1].x == -2 && back.layers[1].y == 1
+        assert back.layers[1].blend == .LinearLight && back.layers[1].opacity == 0.65
+        assert back.composite().pixels.view_of() == merged.pixels.view_of()
+        for n in [0u64, 4, 37, bytes.len() / 2, bytes.len() - 1] {
+            assert (try decode_ora(bytes[..n])).is_err()
+        }
+        bytes[38] = 0
+        assert !is_ora(bytes) && (try decode_ora(bytes)).is_err()
+    }
+}
+
+test "ORA maps SVG and Krita modes and refuses unavailable equivalents" {
+    for mode in photobleed.engine.blend_modes() {
+        if mode == .PassThrough { continue }
+        if mode == .Xor || mode == .PaintNetColorBurn || mode == .PaintNetColorDodge {
+            assert (try ora_op(mode)).is_err()
+        } else { assert ora_blend(ora_op(mode)?)? == mode }
+    }
+    assert ora_blend("krita:soft_light_svg")? == .SoftLight
+    assert ora_blend("krita:add")? == .LinearDodge
+    assert ora_blend("svg:exclusion")? == .Exclusion
+    assert (try ora_blend("svg:dst-in")).is_err()
+}
+
+test "ORA respects versioned isolation defaults and independent layer references" {
+    provide { Codec } {
+        let png = write_raster(move photobleed.engine.Image.filled(2, 2, photobleed.engine.Rgba.black()), "png", 0)?
+        for version in ["0.0.5", "unknown", "0.0.6-rc.1", "0.0.10", "0.1.0", "1.0.0"] {
+            let modern = version != "0.0.5" && version != "unknown"
+            let s = "<image w='5' h='3' version='$version'><stack><!-- top --><stack isolation=' auto ' composite-op='svg:screen'/><stack><layer name='&#x41;' src='a.png' x='2.4'></layer></stack><layer src='a.png'/></stack></image>"
+            let d = decode_ora(ora_fixture(s, png)?)?
+            assert d.layers.len() == 4
+            assert d.layers[1].name == "A" && d.layers[1].x == 2
+            assert (d.layers[2].blend == .Normal) == modern
+            assert (d.layers[3].blend == .PassThrough) == modern
+            d.layers[0].image.set(0, 0, photobleed.engine.Rgba.white())
+            assert d.layers[1].image.get(0, 0) == photobleed.engine.Rgba.black()
+        }
+    }
+}
+
+test "ORA export applies the mask in document space and removes hidden RGB" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.new(7, 1)?
+        let l = photobleed.engine.Layer.pixel("Masked", move photobleed.engine.Image.filled(6, 1, photobleed.engine.Rgba.white()), 1, 0)
+        let mask = photobleed.engine.Mask.filled(7, 1, 0)
+        mask.set(2, 0, 126)
+        mask.set(5, 0, 255)
+        l.mask = .Some(move mask)
+        d.push_layer(move l)
+        assert (try check_ora_save(d)).is_err()
+        let back = decode_ora(encode_ora(d)?)?
+        assert back.layers[0].x == 2 && back.layers[0].image.width == 4
+        assert back.layers[0].image.get(0, 0).a == 126
+        assert back.layers[0].image.get(1, 0) == photobleed.engine.Rgba.clear()
+        assert back.layers[0].image.get(3, 0) == photobleed.engine.Rgba.white()
+        assert d.layers[0].image.get(1, 0).a == 255
+        d.layers[0].mask_enabled = false
+        assert (try encode_ora(d)).is_err()
+        d.layers[0].mask = .None
+        d.layers[0].clipped = true
+        assert (try encode_ora(d)).is_err()
+    }
+}
+
+test "ORA rejects malformed XML, unsafe dimensions, bad layer contents and excessive nesting" {
+    provide { Codec } {
+        let png = write_raster(move photobleed.engine.Image.new(1, 1), "png", 0)?
+        for s in [
+            "<image w='2' h='2'><stack>",
+            "<image w='2' h='2'><stack></image></stack>",
+            "<image w='2' h='2'><stack/><stack/></image>",
+            "<image w='2.5' h='2'><stack/></image>",
+            "<image w='30000' h='30000'><stack/></image>",
+            "<!DOCTYPE image><image w='2' h='2'><stack/></image>",
+            "<image w='2' h='2'><stack><layer src='a.png' opacity='NaN'/></stack></image>",
+            "<image w='2' h='2'><stack><layer src='a.png' x='99999999999'/></stack></image>",
+            "<image w='2' h='2'><stack><layer src='missing.png'/></stack></image>",
+            "<image w='2' h='2'><stack><layer src='a.png'><mask/></layer></stack></image>",
+        ] { assert (try decode_ora(ora_fixture(s, png)?)).is_err() }
+        let markup = "<image w='1' h='1'><stack><layer src='a.png'/></stack></image>"
+        png.put_u32_be(16, 30000)
+        png.put_u32_be(20, 30000)
+        assert (try decode_ora(ora_fixture(markup, png)?)).is_err()
+        let deep: str = "<image w='2' h='2'>"
+        for _ in 0..200 { deep.push("<stack>") }
+        for _ in 0..200 { deep.push("</stack>") }
+        deep.push("</image>")
+        assert (try decode_ora(ora_fixture(deep, b"")?)).is_err()
+        let many: str = "<image w='2' h='2'><stack>"
+        for _ in 0..ORA_NODES + 1 { many.push("<stack/>") }
+        many.push("</stack></image>")
+        assert (try decode_ora(ora_fixture(many, b"")?)).is_err()
+    }
+}
+
+test "ORA explicit export applies pixel fill and folds group fill into opacity" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.new(3, 3)?
+        let l = photobleed.engine.Layer.pixel("Child", move photobleed.engine.Image.filled(3, 3, photobleed.engine.Rgba.white()), 0, 0)
+        l.parent = 2
+        l.fill = 0.5
+        d.push_layer(move l)
+        let g = photobleed.engine.Layer.group("Group")
+        g.blend = .Normal
+        g.opacity = 0.5
+        g.fill = 0.5
+        d.push_layer(move g)
+        d.active = 1
+        assert (try check_ora_save(d)).is_err()
+        let back = decode_ora(encode_ora(d)?)?
+        assert back.active == back.layers[0].id
+        assert back.layers[0].image.get(0, 0).a == 128
+        assert back.layers[0].opacity == 1.0 && back.layers[1].opacity == 0.25
+        assert d.composite().get(0, 0) == back.composite().get(0, 0)
+        d.layers[0].blend = .ColorBurn
+        assert (try encode_ora(d)).is_err()
+    }
+}
+
+// Unmodified archive exported by PhotoCraft CLI 0.24.6 from two.pcraft.
+// The reference composite is part of the archive and independent of our writer.
+test "ORA opens PhotoCraft 0.24.6 and reproduces its composite" {
+    provide { Codec } {
+        let encoded: str = ""
+        encoded.push("UEsDBAoAAAAAAAAAIQDHmvCMEAAAABAAAAAIAAAAbWltZXR5cGVpbWFnZS9vcGVucmFzdGVyUEsDBAoAAAAAAAAAIQAUYHwLBwEAAAcBAAAPAAAAZGF0YS9s")
+        encoded.push("YXllcjAucG5niVBORw0KGgoAAAANSUhEUgAAAQIAAABFCAYAAAChZegwAAAAzklEQVR4nO3YMQ3AMBAEwZcVWCFh/mAcaUm4yAyCq7a45+z3DPBr6/YA4D4h")
+        encoded.push("AIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJA")
+        encoded.push("CAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAEAJACAAhAOIsBIQAhvkAlBADGNjjuvsAAAAASUVORK5C")
+        encoded.push("YIJQSwMECgAAAAAAAAAhAB8zMkbaAQAA2gEAAA8AAABkYXRhL2xheWVyMS5wbmeJUE5HDQoaCgAAAA1JSERSAAABMgAAAHUIBgAAAM3sbaUAAAGhSURBVHic")
+        encoded.push("7dRBDcAgAMBAsiAGI/M09yCCx9LkTkFfnev99gAIe/4OALhlZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RA")
+        encoded.push("npEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdk")
+        encoded.push("QJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBn")
+        encoded.push("ZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQ")
+        encoded.push("Z2RAnpEBeUYG5BkZkGdkQJ6RAXlGBuQZGZBnZECekQF5RgbkGRmQZ2RAnpEBeUYGjLoDZLgC0SzNLsQAAAAASUVORK5CYIJQSwMECgAAAAAAAAAhAJUbgwqJ")
+        encoded.push("AQAAiQEAAAkAAABzdGFjay54bWw8P3htbCB2ZXJzaW9uPSIxLjAiIGVuY29kaW5nPSJVVEYtOCI/Pgo8aW1hZ2UgdmVyc2lvbj0iMC4wLjYiIHc9IjMwNiIg")
+        encoded.push("aD0iMTE3IiB4cmVzPSI3MiIgeXJlcz0iNzIiPjxzdGFjaz48bGF5ZXIgbmFtZT0iV2FybSByZWN0YW5nbGUiIHZpc2liaWxpdHk9InZpc2libGUiIG9wYWNp")
+        encoded.push("dHk9IjAuNjUiIGNvbXBvc2l0ZS1vcD0ic3ZnOnNjcmVlbiIgc3JjPSJkYXRhL2xheWVyMC5wbmciIHg9IjE0IiB5PSIxMiIvPjxsYXllciBuYW1lPSJCYWNr")
+        encoded.push("Z3JvdW5kIiB2aXNpYmlsaXR5PSJ2aXNpYmxlIiBvcGFjaXR5PSIxIiBjb21wb3NpdGUtb3A9InN2ZzpzcmMtb3ZlciIgYWxwaGEtcHJlc2VydmU9InRydWUi")
+        encoded.push("IHNyYz0iZGF0YS9sYXllcjEucG5nIiB4PSIwIiB5PSIwIi8+PC9zdGFjaz48L2ltYWdlPgpQSwMECgAAAAAAAAAhAGFjlFj4AQAA+AEAAA8AAABtZXJnZWRp")
+        encoded.push("bWFnZS5wbmeJUE5HDQoaCgAAAA1JSERSAAABMgAAAHUIBgAAAM3sbaUAAAG/SURBVHic7dbBCQJBEEXBQSYFUxATMaM9GIQRbgobhOYwLuiDqnvDPz163h/P")
+        encoded.push("9wAIu/x6AMC3hAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgTMiBvrh6+btdzlwA5236Mf+AjA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMy")
+        encoded.push("IE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgT")
+        encoded.push("MiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzI")
+        encoded.push("EzIgT8iAvLl6uO3HuUsAFvnIgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMyBMyIE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQM")
+        encoded.push("yBMyIE/IgDwhA/KEDMgTMiBPyIA8IQPyhAzIEzIgT8iAPCED8oQMGHUfKZ8IDjkCz6oAAAAASUVORK5CYIJQSwMECgAAAAAAAAAhAEsNY6iqAQAAqgEAABgA")
+        encoded.push("AABUaHVtYm5haWxzL3RodW1ibmFpbC5wbmeJUE5HDQoaCgAAAA1JSERSAAABAAAAAGIIBgAAAL85DYMAAAFxSURBVHic7dexDcJAFAXBE3IEIU3QCFREQG2U")
+        encoded.push("QguI1CnU4MA20s7kX3rR6m66XB/fASQd9h4A7EcAIEwAIEwAIEwAIEwAIEwAIEwAIEwAIGxaenA7H9dZAoznZ/73AJzWWQKMrQPgCwBhAgBhAgBhAgBhAgBh")
+        encoded.push("AgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBh")
+        encoded.push("AgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBhAgBh09KD++u9zhJgc14AECYAECYAECYAECYAECYA")
+        encoded.push("ECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAECYAMLp+dxkK60S5UPgAAAAASUVORK5C")
+        encoded.push("YIJQSwECCgMKAAAAAAAAACEAx5rwjBAAAAAQAAAACAAAAAAAAAAAAAAApIEAAAAAbWltZXR5cGVQSwECCgMKAAAAAAAAACEAFGB8CwcBAAAHAQAADwAAAAAA")
+        encoded.push("AAAAAAAApIE2AAAAZGF0YS9sYXllcjAucG5nUEsBAgoDCgAAAAAAAAAhAB8zMkbaAQAA2gEAAA8AAAAAAAAAAAAAAKSBagEAAGRhdGEvbGF5ZXIxLnBuZ1BL")
+        encoded.push("AQIKAwoAAAAAAAAAIQCVG4MKiQEAAIkBAAAJAAAAAAAAAAAAAACkgXEDAABzdGFjay54bWxQSwECCgMKAAAAAAAAACEAYWOUWPgBAAD4AQAADwAAAAAAAAAA")
+        encoded.push("AAAApIEhBQAAbWVyZ2VkaW1hZ2UucG5nUEsBAgoDCgAAAAAAAAAhAEsNY6iqAQAAqgEAABgAAAAAAAAAAAAAAKSBRgcAAFRodW1ibmFpbHMvdGh1bWJuYWls")
+        encoded.push("LnBuZ1BLBQYAAAAABgAGAGoBAAAmCQAAAAA=")
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+        let d = decode_ora(bytes)?
+        assert d.width == 306 && d.height == 117 && d.dpi == 72.0
+        assert d.layers.len() == 2 && d.layers[0].name == "Background"
+        assert d.layers[1].name == "Warm rectangle" && d.layers[1].blend == .Screen
+        assert d.layers[1].opacity == 0.65 && d.layers[1].bounds() == photobleed.engine.Rect.new(14, 12, 258, 69)
+        let archive = zip.Archive.from_bytes(bytes)?
+        let expected = read_raster(archive.bytes("mergedimage.png", zip.Options.default())?)?
+        assert expected.pixels.view_of() == d.composite().pixels.view_of()
+        let back = decode_ora(encode_ora(d)?)?
+        assert expected.pixels.view_of() == back.composite().pixels.view_of()
+    }
+}
+
+test "ORA refuses broken parent links and invalid XML characters before saving" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.with_background(1, 1, photobleed.engine.Rgba.white())?
+        d.layers[0].name = "Bad\x01Name"
+        assert (try encode_ora(d)).is_err()
+        d.layers[0].name = "Valid"
+        d.layers[0].parent = 1
+        assert (try encode_ora(d)).is_err()
+        d.layers[0].parent = 0
+        d.selection = .Some(move photobleed.engine.Mask.filled(1, 1, 255))
+        assert (try check_ora_save(d)).is_err()
+    }
+}
+
+test "ORA bakes the mask default and off-canvas values at negative layer offsets" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.new(3, 1)?
+        let l = photobleed.engine.Layer.pixel("Outside", move photobleed.engine.Image.filled(5, 1, photobleed.engine.Rgba.white()), -2, 0)
+        let mask = photobleed.engine.Mask.filled(3, 1, 255)
+        mask.beyond = .Some(move photobleed.engine.MaskPart { rect: photobleed.engine.Rect.new(-1, 0, 1, 1), data: [64] })
+        l.mask = .Some(move mask)
+        d.push_layer(move l)
+        let back = decode_ora(encode_ora(d)?)?
+        assert back.layers[0].x == -2
+        assert back.layers[0].image.get(0, 0).a == 255
+        assert back.layers[0].image.get(1, 0).a == 64
+        assert back.layers[0].image.get(2, 0).a == 255
+    }
+}

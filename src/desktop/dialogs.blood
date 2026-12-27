@@ -1,0 +1,164 @@
+namespace photobleed
+
+@repr(C)
+@derive(Copy)
+struct Color64 { r: f64, g: f64, b: f64, a: f64 }
+
+pub extern service Dialog {
+    fn exists(@ptr name: [u8], test_flags: i32) -> i32 = "g_file_test"
+    fn new() -> u64 = "gtk_dialog_new"
+    fn parent(w: u64, parent: u64) = "gtk_window_set_transient_for"
+    fn button(d: u64, @ptr label: [u8], code: i32) -> u64 = "gtk_dialog_add_button"
+    fn default_response(d: u64, code: i32) = "gtk_dialog_set_default_response"
+    fn run(d: u64) -> i32 = "gtk_dialog_run"
+    fn content(d: u64) -> u64 = "gtk_dialog_get_content_area"
+    fn padding(w: u64, n: u32) = "gtk_container_set_border_width"
+    fn spacing(w: u64, n: i32) = "gtk_box_set_spacing"
+    fn label(@ptr s: [u8]) -> u64 = "gtk_label_new"
+    fn wrap(w: u64, value: i32) = "gtk_label_set_line_wrap"
+    fn max_chars(w: u64, value: i32) = "gtk_label_set_max_width_chars"
+    fn align(w: u64, align: f32) = "gtk_label_set_xalign"
+    fn entry() -> u64 = "gtk_entry_new"
+    fn activate(w: u64, b: i32) = "gtk_entry_set_activates_default"
+    fn set_text(w: u64, @ptr s: [u8]) = "gtk_entry_set_text"
+    fn text(w: u64) -> std.ffi.CStr = "gtk_entry_get_text"
+    fn spin(lo: f64, hi: f64, step: f64) -> u64 = "gtk_spin_button_new_with_range"
+    fn set_value(w: u64, value: f64) = "gtk_spin_button_set_value"
+    fn value(w: u64) -> i32 = "gtk_spin_button_get_value_as_int"
+    fn combo() -> u64 = "gtk_combo_box_text_new"
+    fn option(w: u64, @ptr s: [u8]) = "gtk_combo_box_text_append_text"
+    fn select(w: u64, index: i32) = "gtk_combo_box_set_active"
+    fn index(w: u64) -> i32 = "gtk_combo_box_get_active"
+    fn file(@ptr title: [u8], parent: u64, action: i32, end: u64) -> u64 = "gtk_file_chooser_dialog_new"
+    fn filename(w: u64) -> Option<std.ffi.CStr> = "gtk_file_chooser_get_filename"
+    fn suggest(w: u64, @ptr name: [u8]) = "gtk_file_chooser_set_current_name"
+    fn free(p: u64) = "g_free"
+    fn picker(title: std.ffi.CStr, parent: u64) -> u64 = "gtk_color_chooser_dialog_new"
+    fn set_color(w: u64, v: Color64) = "gtk_color_chooser_set_rgba"
+    fn get_color(w: u64, mut v: Color64) = "gtk_color_chooser_get_rgba"
+}
+
+pub bundle Dialogs = { Dialog, Gtk }
+
+fn form(parent: u64, title: str) -> u64 needs { Dialogs } {
+    let d = Dialog.new()
+    Dialog.parent(d, parent)
+    Gtk.title(d, "$title\0")
+    Gtk.minimum(d, 330, -1)
+    Dialog.padding(Dialog.content(d), 20)
+    Dialog.spacing(Dialog.content(d), 8)
+    d
+}
+
+fn label(d: u64, message: str) needs { Dialogs } {
+    let l = Dialog.label("$message\0")
+    Dialog.align(l, 0.0)
+    Dialog.wrap(l, 1)
+    Dialog.max_chars(l, 75)
+    Gtk.add(Dialog.content(d), l)
+}
+
+fn notice(parent: u64, message: str) needs { Dialogs } {
+    let d = form(parent,"Photobleed")
+    defer Gtk.destroy(d)
+    label(d,message)
+    let _ = Dialog.button(d,"OK\0",-3)
+    Dialog.default_response(d,-3)
+    Gtk.show(d)
+    let _ = Dialog.run(d)
+}
+
+fn accept(d: u64, verb: str) -> bool needs { Dialogs } {
+    let _ = Dialog.button(d, "Cancel\0", -6)
+    let _ = Dialog.button(d, "$verb\0", -3)
+    Dialog.default_response(d, -3)
+    Gtk.show(d)
+    Dialog.run(d) == -3
+}
+
+fn confirm(parent: u64, message: str, verb: str) -> bool needs { Dialogs } {
+    let d = form(parent, "Photobleed")
+    defer Gtk.destroy(d)
+    label(d, message)
+    accept(d, verb)
+}
+
+fn prompt(parent: u64, title: str, initial: str) -> Option<str> needs { Dialogs } {
+    let d = form(parent, title)
+    defer Gtk.destroy(d)
+    label(d, title)
+    let entry = Dialog.entry()
+    Dialog.set_text(entry, "$initial\0")
+    Dialog.activate(entry, 1)
+    Gtk.add(Dialog.content(d), entry)
+    if !accept(d, "Apply") { return .None }
+    let s = Dialog.text(entry).to_str() ?? ""
+    if s == "" { return .None }
+    .Some(move s)
+}
+
+struct Field { name: str, value: i32, low: i32, high: i32 }
+
+fn field(name: str, value: i32, low: i32, high: i32) -> Field {
+    Field { name: name.clone(), value, low, high }
+}
+
+fn numbers(parent: u64, title: str, fields: [Field]) -> Option<Vec<i32>> needs { Dialogs } {
+    let d = form(parent, title)
+    defer Gtk.destroy(d)
+    let entries: Vec<u64> = []
+    for f in fields {
+        label(d, f.name)
+        let spin = Dialog.spin(f.low.to_f64(), f.high.to_f64(), 1.0)
+        Dialog.set_value(spin, f.value.to_f64())
+        Dialog.activate(spin, 1)
+        Gtk.add(Dialog.content(d), spin)
+        entries.push(spin)
+    }
+    if !accept(d, "Apply") { return .None }
+    let values: Vec<i32> = []
+    for entry in entries { values.push(Dialog.value(entry)) }
+    .Some(move values)
+}
+
+fn choose(parent: u64, title: str, items: [str], selected: i32) -> Option<u64> needs { Dialogs } {
+    let d = form(parent, title)
+    defer Gtk.destroy(d)
+    label(d, title)
+    let combo = Dialog.combo()
+    for item in items { Dialog.option(combo, "$item\0") }
+    Dialog.select(combo, selected)
+    Gtk.add(Dialog.content(d), combo)
+    if !accept(d, "Apply") { return .None }
+    let n = Dialog.index(combo)
+    if n < 0 { return .None }
+    .Some(n.to_u64())
+}
+
+fn choose_file(parent: u64, title: str, suggestion: str) -> Option<str> needs { Dialogs } {
+    let save = suggestion != ""
+    let d = Dialog.file("$title\0", parent, if save { 1 } else { 0 }, 0)
+    defer Gtk.destroy(d)
+    if save {
+        Dialog.suggest(d, "$suggestion\0")
+    }
+    if !accept(d, if save { "Save" } else { "Open" }) { return .None }
+    let .Some(s) = Dialog.filename(d) else { return .None }
+    let addr = s.as_ptr()
+    defer Dialog.free(addr)
+    let path = s.to_str() ?? ""
+    if path == "" { return .None }
+    .Some(move path)
+}
+
+fn channel(v: f64) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+fn pick(parent: u64, color: engine.Rgba) -> engine.Rgba needs { Dialogs } {
+    let d = Dialog.picker(c"Choose color", parent)
+    defer Gtk.destroy(d)
+    let v = Color64 { r: color.r.to_f64()/255.0, g: color.g.to_f64()/255.0, b: color.b.to_f64()/255.0, a: color.a.to_f64()/255.0 }
+    Dialog.set_color(d, v)
+    if Dialog.run(d) != -5 { return color }
+    Dialog.get_color(d, mut v)
+    engine.Rgba { r: channel(v.r), g: channel(v.g), b: channel(v.b), a: channel(v.a) }
+}

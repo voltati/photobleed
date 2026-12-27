@@ -1,0 +1,335 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/format.
+// Writes a .pcraft bundle that PhotoCraft 0.24.6 opens. Entries are stored, manifest.json first, the tiles sorted by name.
+namespace photobleed.pcraft
+
+priv const CLEAR: str = "00000000"
+
+priv struct Packed { path: str, bytes: Vec<u8> }
+
+/// The distinct tiles of the file.
+priv struct Tiles { seen: Map<str, bool>, packed: Vec<Packed> }
+
+priv fn Tiles.add(mut t: Tiles, samples: [u8]) -> str {
+    let hash = std.enc.hex_32(std.hash.blake3(samples))
+    if !t.seen.contains(hash) {
+        t.packed.push(Packed { path: "tiles/$hash.zst", bytes: std.compress.zstd.compress(samples) })
+        t.seen.put(hash.clone(), true)
+    }
+    hash
+}
+
+/// The file for `doc`. Layers, masks, groups, adjustments and the selection stay editable.
+/// Fails when `load` would refuse the file as too large.
+pub fn encode(doc: photobleed.engine.Document) -> Vec<u8> fails { Error } { encode_with(doc, Limits {})? }
+
+pub fn encode_with(doc: photobleed.engine.Document, limits: Limits) -> Vec<u8> fails { Error } {
+    check(doc)?
+    if pixel_cost(doc) > limits.pixel_bytes { fail Error.TooLarge { what: "its pixels need too much memory" } }
+    let tiles = Tiles { seen: Map.new(), packed: [] }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("format_version", FORMAT_VERSION)
+    w.field_str("generator", "photobleed")
+    w.key("document")
+    write_document(mut w, doc, mut tiles)?
+    w.field_null("thumbnail")
+    w.field_null("composite")
+    w.end_object()
+    let manifest = w.finish()
+    preflight(std.bytes.of_str(manifest), limits)?
+    if tiles.packed.len() >= MAX_ENTRIES { fail Error.TooLarge { what: "its contents" } }
+    let out = zip.Archive.new()
+    tiles.packed.sort_by_key(|p| p.path.clone())
+    try {
+        out.put("manifest.json", std.bytes.of_str(manifest), zip.Method.Stored)?
+        for p in tiles.packed { out.put(p.path, p.bytes, zip.Method.Stored)? }
+    } catch { _ => fail Error.TooLarge { what: "its contents" } }
+    let file = out.to_bytes()
+    if file.len() > limits.file_bytes { fail Error.TooLarge { what: "the file" } }
+    file
+}
+
+/// The most that the reader charges to its pixel budget for this document.
+priv fn pixel_cost(doc: photobleed.engine.Document) -> u64 {
+    let area = doc.width.to_u64() * doc.height.to_u64()
+    let plane = area + ((doc.width.to_u64() + 255) / 256) * ((doc.height.to_u64() + 255) / 256) * 65536
+    let sum: u64 = if doc.selection.is_some() { plane } else { 0 }
+    for l in doc.layers {
+        if l.mask is .Some(m) {
+            sum = sum + plane
+            if m.beyond is .Some(part) && !part.rect.is_empty() {
+                let p = part.rect
+                let count = (((p.x + p.w - 1) >> 8) - (p.x >> 8) + 1).to_u64() * (((p.y + p.h - 1) >> 8) - (p.y >> 8) + 1).to_u64()
+                sum = sum + p.w.to_u64() * p.h.to_u64() + count * 65536
+            }
+        }
+        let r = l.bounds()
+        if l.is_pixel() && !r.is_empty() {
+            let across = ((r.x + r.w - 1) >> 8) - (r.x >> 8) + 1
+            let down = ((r.y + r.h - 1) >> 8) - (r.y >> 8) + 1
+            sum = sum + across.to_u64() * down.to_u64() * 262144
+        }
+    }
+    sum
+}
+
+priv fn invalid(what: str) -> Error { Error.Invalid { what: what.clone() } }
+
+priv fn check_mask(m: photobleed.engine.Mask, doc: photobleed.engine.Document) fails { Error } {
+    if m.width != doc.width || m.height != doc.height || m.data.len() != doc.width.to_u64() * doc.height.to_u64() {
+        fail invalid("a mask does not have the size of the canvas")
+    }
+    if m.beyond is .Some(part) {
+        let r = part.rect
+        if part.data.len() == 0 && r.is_empty() { return }
+        if r.is_empty() || part.data.len() != r.w.to_u64() * r.h.to_u64() { fail invalid("a mask's values past the canvas do not match their size") }
+        if !photobleed.engine.valid_size(r.w, r.h) { fail Error.TooLarge { what: "a mask is too wide or too high" } }
+        if r.x.to_i64().abs() > 40000000 || r.y.to_i64().abs() > 40000000 { fail invalid("a mask is too far from the canvas") }
+    }
+}
+
+priv fn check(doc: photobleed.engine.Document) fails { Error } {
+    if !photobleed.engine.valid_size(doc.width, doc.height) { fail invalid("the canvas size is out of range") }
+    if !(doc.dpi > 0.0 && doc.dpi <= 3.4028235e38) { fail invalid("the resolution is not a positive number") }
+    if doc.selection is .Some(m) { check_mask(m, doc)? }
+    let groups: Map<u64, bool> = Map.new()
+    for l in doc.layers {
+        if l.id == 0 || groups.contains(l.id) { fail invalid("two layers share an id") }
+        groups.put(l.id, l.is_group())
+    }
+    for l in doc.layers {
+        if l.parent != 0 && groups.lookup(l.parent) != .Some(true) { fail invalid("a layer is inside something that is not a group") }
+        if l.image.width < 0 || l.image.height < 0 || l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 {
+            fail invalid("a layer's pixels do not match its size")
+        }
+        if l.image.pixels.len() > 0 && !photobleed.engine.valid_size(l.image.width, l.image.height) { fail invalid("a layer is too large") }
+        if l.x.to_i64().abs() > 40000000 || l.y.to_i64().abs() > 40000000 { fail invalid("a layer is too far from the canvas") }
+        if l.mask is .Some(m) { check_mask(m, doc)? }
+    }
+}
+
+priv fn write_document(mut w: std.json.Writer, doc: photobleed.engine.Document, mut tiles: Tiles) fails { Error } {
+    w.begin_object()
+    w.field_u64("id", doc.next_id)
+    w.field_str("name", doc.name)
+    w.key("size")
+    w.begin_object()
+    w.field_i64("width", doc.width.to_i64())
+    w.field_i64("height", doc.height.to_i64())
+    w.end_object()
+    put_field(mut w, "resolution_dpi", doc.dpi)?
+    w.field_str("mode", "Rgb")
+    w.field_str("depth", "U8")
+    w.field_null("icc_profile")
+    w.key("layers")
+    let written: u64 = 0
+    write_layers(mut w, doc, 0, 0, mut tiles, mut written)?
+    // A layer inside a group that contains itself is never reached.
+    if written != doc.layers.len() { fail invalid("a group contains itself") }
+    empty_list(mut w, "channels")
+    w.key("guides")
+    w.begin_object()
+    empty_list(mut w, "horizontal")
+    empty_list(mut w, "vertical")
+    w.end_object()
+    w.key("selection")
+    if doc.selection is .Some(m) { write_plane(mut w, m, 0, .None, mut tiles) } else { w.null() }
+    w.key("metadata")
+    w.begin_object()
+    w.field_null("xmp")
+    w.field_null("exif")
+    empty_list(mut w, "psd_resources")
+    empty_list(mut w, "psd_global_blocks")
+    w.end_object()
+    w.key("global_light")
+    w.begin_object()
+    w.field_f32("angle", 120.0)
+    w.field_f32("altitude", 30.0)
+    w.end_object()
+    w.end_object()
+}
+
+priv fn empty_list(mut w: std.json.Writer, key: str) {
+    w.key(key)
+    w.begin_array()
+    w.end_array()
+}
+
+/// The children of `parent`, bottom to top.
+priv fn write_layers(mut w: std.json.Writer, doc: photobleed.engine.Document, parent: u64, depth: u64, mut tiles: Tiles, mut written: u64) fails { Error } {
+    if depth > MAX_GROUPS { fail Error.TooLarge { what: "its layers are nested too deep" } }
+    w.begin_array()
+    let bottom = parent == 0
+    for l in doc.layers {
+        if l.parent != parent { continue }
+        written = written + 1
+        w.begin_object()
+        w.field_u64("id", l.id)
+        w.field_str("name", l.name)
+        w.field_bool("visible", l.visible)
+        write_locks(mut w, l.locked, l.background && bottom && l.is_pixel() && !l.clipped)
+        bottom = false
+        w.field_str("blend", blend_name(l.blend))
+        put_field(mut w, "opacity", l.opacity)?
+        put_field(mut w, "fill_opacity", l.fill)?
+        w.field_bool("clipped", l.clipped)
+        w.key("mask")
+        if l.mask is .Some(m) { write_mask(mut w, m, l.mask_enabled, mut tiles) } else { w.null() }
+        w.field_null("vector_mask")
+        w.key("effects")
+        w.begin_object()
+        w.field_bool("enabled", true)
+        empty_list(mut w, "items")
+        w.field_null("psd_raw")
+        w.end_object()
+        w.field_str("label", "None")
+        w.key("content")
+        w.begin_object()
+        match l.kind {
+            .Pixel => {
+                w.field_str("kind", "raster")
+                w.key("surface")
+                write_raster(mut w, l, mut tiles)
+            },
+            .Group => {
+                w.field_str("kind", "group")
+                w.key("children")
+                write_layers(mut w, doc, l.id, depth + 1, mut tiles, mut written)?
+                w.field_bool("expanded", true)
+                w.field_null("artboard")
+            },
+            .Adjustment { adjust } => {
+                w.field_str("kind", "adjustment")
+                w.key("adjustment")
+                write_adjust(mut w, adjust)?
+            },
+        }
+        w.end_object()
+        empty_list(mut w, "psd_blocks")
+        w.field_null("psd_id")
+        w.field_null("fill_cache")
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_locks(mut w: std.json.Writer, all: bool, background: bool) {
+    w.key("locks")
+    w.begin_object()
+    w.field_bool("transparency", background)
+    w.field_bool("pixels", false)
+    w.field_bool("position", background)
+    w.field_bool("artboard", false)
+    w.field_bool("all", all)
+    w.end_object()
+}
+
+priv fn write_mask(mut w: std.json.Writer, m: photobleed.engine.Mask, enabled: bool, mut tiles: Tiles) {
+    w.begin_object()
+    w.key("surface")
+    write_plane(mut w, m, m.outside, m.beyond, mut tiles)
+    w.field_bool("enabled", enabled)
+    w.field_bool("linked", true)
+    w.field_f32("density", 1.0)
+    w.field_f32("feather", 0.0)
+    w.end_object()
+}
+
+priv fn open_surface(mut w: std.json.Writer, mode: str, alpha: bool, back: str) {
+    w.begin_object()
+    w.key("format")
+    w.begin_object()
+    w.field_str("mode", mode)
+    w.field_str("sample", "U8")
+    w.field_bool("alpha", alpha)
+    w.end_object()
+    w.field_str("default", back)
+    w.key("tiles")
+    w.begin_array()
+}
+
+priv fn write_tile(mut w: std.json.Writer, tx: i32, ty: i32, hash: str) {
+    w.begin_object()
+    w.field_i64("tx", tx.to_i64())
+    w.field_i64("ty", ty.to_i64())
+    w.field_str("hash", hash)
+    w.end_object()
+}
+
+priv fn write_raster(mut w: std.json.Writer, l: photobleed.engine.Layer, mut tiles: Tiles) {
+    open_surface(mut w, "Rgb", true, CLEAR)
+    let area = l.bounds()
+    if !area.is_empty() {
+        // `>>` rounds towards minus infinity, so tiles left of the canvas get negative places.
+        for ty in (area.y >> 8)..((area.y + area.h - 1) >> 8) + 1 {
+            for tx in (area.x >> 8)..((area.x + area.w - 1) >> 8) + 1 {
+                let samples = cut(l.image.pixels, area, tx, ty, 4, 0)
+                if !all_zero(samples) { write_tile(mut w, tx, ty, tiles.add(samples)) }
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// A mask or the selection. `back` is its value everywhere else, `part` what it holds past the canvas.
+priv fn write_plane(mut w: std.json.Writer, m: photobleed.engine.Mask, back: u8, part: Option<photobleed.engine.MaskPart>, mut tiles: Tiles) {
+    open_surface(mut w, "Grayscale", false, hex_byte(back))
+    let area = photobleed.engine.Rect.new(0, 0, m.width, m.height)
+    let right = (m.width - 1) / TILE
+    let bottom = (m.height - 1) / TILE
+    for ty in 0..bottom + 1 {
+        for tx in 0..right + 1 { write_mask_tile(mut w, m, area, back, part, tx, ty, mut tiles) }
+    }
+    if part is .Some(p) && !p.rect.is_empty() {
+        let r = p.rect
+        for ty in (r.y >> 8)..((r.y + r.h - 1) >> 8) + 1 {
+            for tx in (r.x >> 8)..((r.x + r.w - 1) >> 8) + 1 {
+                if tx >= 0 && tx <= right && ty >= 0 && ty <= bottom { continue }
+                write_mask_tile(mut w, m, area, back, part, tx, ty, mut tiles)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_mask_tile(mut w: std.json.Writer, m: photobleed.engine.Mask, area: photobleed.engine.Rect, back: u8, part: Option<photobleed.engine.MaskPart>, tx: i32, ty: i32, mut tiles: Tiles) {
+    let samples = Vec.filled<u8>(65536, back)
+    if part is .Some(p) { lay(mut samples, p.data, p.rect, tx, ty, 1) }
+    // Last, because the canvas values count where the two overlap.
+    lay(mut samples, m.data, area, tx, ty, 1)
+    if !samples.view_of().all(|b| b == back) { write_tile(mut w, tx, ty, tiles.add(samples)) }
+}
+
+/// One tile of the pixels covering `area`, `back` where it leaves them.
+priv fn cut(from: Vec<u8>, area: photobleed.engine.Rect, tx: i32, ty: i32, size: u64, back: u8) -> Vec<u8> {
+    let out = Vec.filled<u8>(TILE.to_u64() * TILE.to_u64() * size, back)
+    lay(mut out, from, area, tx, ty, size)
+    out
+}
+
+/// Copies the part of `area` that lies in the tile onto it.
+priv fn lay(mut out: Vec<u8>, from: Vec<u8>, area: photobleed.engine.Rect, tx: i32, ty: i32, size: u64) {
+    let tile = photobleed.engine.Rect.new(tx * TILE, ty * TILE, TILE, TILE)
+    // `area` can lie past the range Rect.intersect keeps exact.
+    let x0 = std.num.max(tile.x, area.x)
+    let y0 = std.num.max(tile.y, area.y)
+    let x1 = std.num.min(tile.x + TILE, area.x + area.w)
+    let y1 = std.num.min(tile.y + TILE, area.y + area.h)
+    if x1 <= x0 { return }
+    for y in y0..y1 {
+        let start = ((y - area.y).to_u64() * area.w.to_u64() + (x0 - area.x).to_u64()) * size
+        let at = ((y - tile.y).to_u64() * TILE.to_u64() + (x0 - tile.x).to_u64()) * size
+        out.copy_from_slice(at, from.view_of(), start, (x1 - x0).to_u64() * size)
+    }
+}
+
+priv fn hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (v >> 4).to_u64()
+    let lo = (v & 15).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}

@@ -1,0 +1,40 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// How much memory an undo step holds.
+namespace photobleed.engine
+
+/// The bytes that all undo steps hold.
+priv fn held_bytes(ed: Editor) -> u64 {
+    let n: u64 = 0
+    for s in ed.undo_steps { for e in s.entries { for p in e.planes { n = n + plane_bytes(p) } } }
+    n
+}
+
+priv fn grey_editor(w: i32, h: i32) -> Editor fails { EditError } {
+    let px = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255)
+    for i in 0..px.len() { if i % 4 != 3 { px[i] = (i / 4 % 200).to_u8() } }
+    Editor.new(move Document.from_image("p", move Image.from_rgba(w, h, move px)?)?)
+}
+
+test "a step that changes part of a layer holds only that part" {
+    let w = PATCH_W * 4
+    let h = PATCH_H * 10
+    let whole = w.to_u64() * h.to_u64() * 4
+    // Tenths of the layer that change, and tenths that the step may hold.
+    for (tenths, held) in [(1i32, 1u64), (5, 5), (6, 6), (8, 8), (9, 10), (10, 10)] {
+        let ed = grey_editor(w, h)?
+        let before = ed.doc.layers[0].image.pixels.clone()
+        ed.select_rect(Rect.new(0, 0, w, PATCH_H * tenths), SelectOp.Replace)?
+        let empty = held_bytes(ed)
+        ed.adjust(Adjust.Invert)?
+        assert held_bytes(ed) - empty == whole / 10 * held
+        let after = ed.doc.layers[0].image.pixels.clone()
+        assert before != after
+        ed.undo()?
+        assert ed.doc.layers[0].image.pixels == before
+        ed.redo()?
+        assert ed.doc.layers[0].image.pixels == after
+        ed.undo()?
+        assert ed.doc.layers[0].image.pixels == before
+    }
+}

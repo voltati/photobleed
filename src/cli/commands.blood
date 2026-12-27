@@ -1,0 +1,140 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Supported PhotoCraft command IDs and their accepted JSON keys.
+namespace photobleed.cli
+
+@derive(std.Json)
+struct Spec { id: str, params: str }
+
+priv fn add(mut items: Vec<Spec>, id: str, params: str) {
+    items.push(move Spec { id: id.clone(), params: params.clone() })
+}
+
+priv fn both(mut items: Vec<Spec>, id: str, params: str) {
+    add(mut items, "image.adjustments.$id", params)
+    add(mut items, "layer.newAdjustmentLayer.$id", std.text.concat(params, " name opacity mode clipToPrevious"))
+}
+
+fn commands() -> Vec<Spec> {
+    let v = Vec.new<Spec>()
+    for id in ["document.inspect", "edit.undo", "edit.redo", "edit.clear", "edit.copy", "edit.cut", "edit.paste", "select.all", "select.deselect", "select.inverse",
+        "layer.flattenImage", "layer.mergeVisible", "image.imageRotation.180", "image.imageRotation.90cw", "image.imageRotation.90ccw",
+        "image.imageRotation.flipCanvasHorizontal", "image.imageRotation.flipCanvasVertical", "image.adjustments.desaturate",
+        "filter.sharpen.sharpen", "filter.stylize.findEdges"] { add(mut v, id, "") }
+    for id in ["layer.delete", "layer.mergeDown", "layer.layerMask.revealAll", "layer.layerMask.hideAll", "layer.layerMask.revealSelection", "layer.layerMask.hideSelection",
+        "layer.layerMask.delete", "layer.layerMask.apply", "edit.transform.flipHorizontal", "edit.transform.flipVertical"] { add(mut v, id, "layer") }
+    for id in ["filter.blur.gaussianBlur", "filter.blur.boxBlur", "filter.other.highPass", "filter.noise.median",
+        "select.modify.expand", "select.modify.contract", "select.modify.feather"] { add(mut v, id, "radius") }
+    add(mut v, "document.pixel", "x y")
+    add(mut v, "document.sampleColor", "x y")
+    add(mut v, "layer.new.layer", "name opacity mode clipToPrevious")
+    add(mut v, "layer.new.group", "name opacity mode")
+    for id in ["layer.groupLayers", "layer.new.groupFromLayers"] { add(mut v, id, "name opacity mode layer") }
+    for id in ["layer.ungroupLayers", "layer.arrange.bringForward", "layer.arrange.sendBackward", "layer.arrange.bringToFront",
+        "layer.arrange.sendToBack", "edit.transform.rotate180", "edit.transform.rotate90Cw", "edit.transform.rotate90Ccw"] {
+        add(mut v, id, "layer")
+    }
+    add(mut v, "layer.select", "layer name")
+    add(mut v, "layer.duplicate", "layer name")
+    add(mut v, "layer.setProps", "layer name visible locked blend clipped opacity fill")
+    add(mut v, "layer.translate", "layer dx dy")
+    add(mut v, "layer.layerMask.enabled", "layer enabled")
+    add(mut v, "edit.fill", "contents color opacity mode")
+    add(mut v, "edit.transform", "layer scaleX scaleY rotate dx dy interpolation")
+    add(mut v, "select.rect", "x y width height ellipse mode feather")
+    add(mut v, "select.lasso", "points mode feather")
+    add(mut v, "select.magicWand", "x y tolerance contiguous mode")
+    add(mut v, "paint.stroke", "points size hardness opacity flow spacing color mode erase target")
+    add(mut v, "paint.bucket", "x y color tolerance contiguous")
+    add(mut v, "paint.gradient", "from to style colors opacity mode reverse")
+    add(mut v, "shape.create", "kind rect radii from to weight fill stroke")
+    add(mut v, "image.imageSize", "width height percent resolution resample")
+    add(mut v, "image.canvasSize", "width height anchor relative")
+    add(mut v, "image.crop", "x y width height")
+    add(mut v, "filter.sharpen.smartSharpen", "amount radius reduceNoise")
+    add(mut v, "filter.sharpen.unsharpMask", "amount radius threshold")
+    add(mut v, "filter.noise.addNoise", "amount distribution monochromatic seed")
+    add(mut v, "filter.pixelate.mosaic", "cellSize")
+    add(mut v, "filter.stylize.emboss", "angle height amount")
+    both(mut v, "invert", "")
+    both(mut v, "brightnessContrast", "brightness contrast legacy")
+    both(mut v, "levels", "inBlack inWhite gamma outBlack outWhite red green blue")
+    both(mut v, "curves", "points red green blue pencil")
+    both(mut v, "exposure", "exposure offset gamma")
+    both(mut v, "vibrance", "vibrance saturation")
+    both(mut v, "hueSaturation", "hue saturation lightness colorize")
+    both(mut v, "colorBalance", "shadows midtones highlights preserveLuminosity")
+    both(mut v, "blackWhite", "reds yellows greens cyans blues magentas tint tintColor")
+    both(mut v, "photoFilter", "density color preserveLuminosity")
+    both(mut v, "channelMixer", "red green blue gray monochrome")
+    both(mut v, "posterize", "levels")
+    both(mut v, "threshold", "level")
+    both(mut v, "gradientMap", "stops reverse dither")
+    both(mut v, "selectiveColor", "method relative colors cyan magenta yellow black reds yellows greens cyans blues magentas whites neutrals blacks")
+    v
+}
+
+fn check_keys(id: str, p: std.json.Value, params: str) fails { Problem } {
+    let allowed = std.text.split_whitespace(params)
+    if p is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let found = false
+            for key in allowed { if key == k { found = true; break } }
+            if !found { fail .Invalid("$id does not support parameter $k.") }
+            for j in 0..i { if keys[j] == k { fail .Invalid("Repeated parameter $k.") } }
+        }
+    }
+}
+
+fn validate(step: Step, registry: Vec<Spec>) fails { Problem } {
+    for spec in registry {
+        if spec.id == step.id { check_keys(step.id, step.params, spec.params)?; return }
+    }
+    let id = step.id.clone()
+    fail .Invalid("Unknown command $id. Run photobleed commands to list supported IDs.")
+}
+
+fn list(args: [str]) needs { std.sys.Stdio } fails { Problem } {
+    let json = false
+    let filter_text = ""
+    let names = Vec.new<str>()
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        match arg {
+            "--all" => {}
+            "--json" => json = true
+            "--filter" => {
+                if i == args.len() { fail .Usage("Expected --filter TEXT.") }
+                filter_text = std.text.ascii_lower_str(args[i])
+                i += 1
+            }
+            _ => {
+                if std.text.starts_with(arg, "-") { fail .Usage("Unexpected flag $arg.") }
+                names.push(move arg)
+            }
+        }
+    }
+    let results = Vec.new<Spec>()
+    let registry = commands()
+    for spec in registry {
+        let include = names.len() == 0
+        for n in names {
+            if n == spec.id || std.text.starts_with(spec.id, "$n.") { include = true }
+        }
+        if include && std.text.contains(std.text.ascii_lower_str(spec.id), filter_text) { add(mut results, spec.id, spec.params) }
+    }
+    if results.len() == 0 && names.len() > 0 { fail .Usage("No matching commands.") }
+    if json {
+        if results.len() == 1 && names.len() == 1 && results[0].id == names[0] { line(std.json.encode(results[0]))? }
+        else { line(std.json.encode(results))? }
+    } else {
+        for s in results {
+            let id = s.id.clone()
+            let params = s.params.clone()
+            line("$id\t$params")?
+        }
+    }
+}

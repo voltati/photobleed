@@ -1,0 +1,372 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/algo/src/selection.rs,
+// crates/algo/src/selection/marquee.rs, crates/algo/src/selection/morphology.rs.
+// Builds and changes selection masks: marquees, lasso, wand, grow, shrink and feather.
+namespace photobleed.engine
+
+@derive(Copy, Eq, Show)
+pub enum SelectOp { Replace, Add, Subtract, Intersect }
+
+/// Levels past the tolerance over which a wand's edge fades out.
+priv const FRINGE_LEVELS: f32 = 216.0
+
+/// `r` on a `w` by `h` mask.
+priv fn rect_mask(w: i32, h: i32, r: Rect) -> Mask {
+    let m = Mask.filled(w, h, 0)
+    let part = r.intersect(Rect.new(0, 0, w, h))
+    for y in part.y..part.y + part.h {
+        let i = y.to_u64() * w.to_u64() + part.x.to_u64()
+        for _ in 0..part.w {
+            m.data[i] = 255
+            i = i + 1
+        }
+    }
+    m
+}
+
+/// Coverage of a pixel by the ellipse inscribed in `r`: a linear ramp one pixel wide across the edge.
+priv fn ellipse_cover(r: Rect, x: i32, y: i32) -> f32 {
+    let rx = r.w.to_f64() / 2.0
+    let ry = r.h.to_f64() / 2.0
+    let dx = x.to_f64() + 0.5 - (r.x.to_f64() + rx)
+    let dy = y.to_f64() + 0.5 - (r.y.to_f64() + ry)
+    if std.num.min(r.w, r.h) <= 3 { return small_ellipse_cover(dx, dy, rx, ry) }
+    let u = dx / rx
+    let v = dy / ry
+    let f = (u * u + v * v).sqrt()
+    let across = dx.abs() / (rx * rx) + dy.abs() / (ry * ry)
+    if across <= 0.0 { return 1.0 }
+    (0.5 - (f - 1.0) * f / across).clamp(0.0, 1.0).to_f32()
+}
+
+/// Share of the pixel's 4 by 4 samples inside, for ellipses at most 3 pixels across.
+priv fn small_ellipse_cover(dx: f64, dy: f64, rx: f64, ry: f64) -> f32 {
+    let n: i32 = 0
+    for i in 0i32..16 {
+        let u = (dx + ((i % 4).to_f64() - 1.5) / 4.0) / rx
+        let v = (dy + ((i / 4).to_f64() - 1.5) / 4.0) / ry
+        if u * u + v * v <= 1.0 { n = n + 1 }
+    }
+    n.to_f32() / 16.0
+}
+
+/// The ellipse inscribed in `r`; one a single pixel wide or high selects nothing.
+priv fn ellipse_mask(w: i32, h: i32, r: Rect) -> Mask {
+    let m = Mask.filled(w, h, 0)
+    if r.w <= 1 || r.h <= 1 { return m }
+    let part = r.intersect(Rect.new(0, 0, w, h))
+    for y in part.y..part.y + part.h {
+        let i = y.to_u64() * w.to_u64() + part.x.to_u64()
+        for x in part.x..part.x + part.w {
+            m.data[i] = to_byte(ellipse_cover(r, x, y))
+            i = i + 1
+        }
+    }
+    m
+}
+
+/// Even-odd coverage of the polygon over `area`: four sample rows a pixel, exact along each row.
+priv fn polygon_cover(points: [Point], area: Rect) -> Vec<f32> {
+    let w = std.num.max(area.w, 0)
+    let out = Vec.filled<f32>(w.to_u64() * std.num.max(area.h, 0).to_u64(), 0.0)
+    let n = points.len()
+    if n < 3 || w == 0 { return out }
+    let xs: Vec<f32> = []
+    for row in 0..area.h {
+        let base = row.to_u64() * w.to_u64()
+        for s in 0i32..4 {
+            let y = (area.y + row).to_f32() + (s.to_f32() + 0.5) / 4.0
+            xs.clear()
+            for i in 0..n {
+                let a = points[i]
+                let b = points[(i + 1) % n]
+                if (a.y <= y) != (b.y <= y) { insert_sorted(mut xs, a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x) - area.x.to_f32()) }
+            }
+            let k: u64 = 0
+            while k + 1 < xs.len() {
+                add_span(mut out, base, w, xs[k], xs[k + 1])
+                k = k + 2
+            }
+        }
+    }
+    for i in 0..out.len() { out[i] = out[i].min(1.0) }
+    out
+}
+
+priv fn insert_sorted(mut xs: Vec<f32>, v: f32) {
+    xs.push(v)
+    let i = xs.len() - 1
+    while i > 0 && xs[i - 1] > v {
+        xs[i] = xs[i - 1]
+        i = i - 1
+    }
+    xs[i] = v
+}
+
+/// Adds a quarter of the horizontal coverage of `from..to` to one row.
+priv fn add_span(mut out: Vec<f32>, base: u64, w: i32, from: f32, to: f32) {
+    let x0 = from.max(0.0)
+    let x1 = to.min(w.to_f32())
+    if x1 <= x0 { return }
+    let last = std.num.min(x1.ceil().to_i32(), w)
+    for x in x0.floor().to_i32()..last {
+        let cover = (x + 1).to_f32().min(x1) - x.to_f32().max(x0)
+        let i = base + x.to_u64()
+        out[i] = out[i] + cover.max(0.0) / 4.0
+    }
+}
+
+/// Pixels the polygon may touch.
+priv fn polygon_bounds(points: [Point]) -> Rect {
+    if points.len() == 0 { return Rect.new(0, 0, 0, 0) }
+    let x0 = points[0].x
+    let y0 = points[0].y
+    let x1 = x0
+    let y1 = y0
+    for p in points {
+        x0 = x0.min(p.x)
+        y0 = y0.min(p.y)
+        x1 = x1.max(p.x)
+        y1 = y1.max(p.y)
+    }
+    span_rect(x0, y0, x1, y1)
+}
+
+/// The whole pixels around a float box.
+priv fn span_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+    let l = coord(x0.floor().to_i32())
+    let t = coord(y0.floor().to_i32())
+    Rect.new(l, t, coord(x1.ceil().to_i32()) - l, coord(y1.ceil().to_i32()) - t)
+}
+
+priv fn polygon_mask(w: i32, h: i32, points: [Point]) -> Mask {
+    let m = Mask.filled(w, h, 0)
+    let part = polygon_bounds(points).intersect(Rect.new(0, 0, w, h))
+    let cover = polygon_cover(points, part)
+    let k: u64 = 0
+    for y in part.y..part.y + part.h {
+        for x in part.x..part.x + part.w {
+            m.set(x, y, to_byte(cover[k]))
+            k = k + 1
+        }
+    }
+    m
+}
+
+/// `add` combined with the current selection. Without one, Subtract and Intersect start from everything.
+priv fn combine_masks(old: Option<Mask>, add: Mask, op: SelectOp) -> Mask {
+    let out = add.duplicate()
+    if op == SelectOp.Replace { return out }
+    if old is .Some(m) {
+        for i in 0..out.data.len() {
+            let a = m.data[i]
+            let b = add.data[i]
+            out.data[i] = match op {
+                .Add => std.num.max(a, b),
+                .Subtract => ((a.to_u32() * (255 - b.to_u32()) + 127) / 255).to_u8(),
+                .Intersect => ((a.to_u32() * b.to_u32() + 127) / 255).to_u8(),
+                .Replace => b,
+            }
+        }
+        return out
+    }
+    if op == SelectOp.Subtract { out.invert() }
+    out
+}
+
+/// Largest channel difference in colour.
+priv fn color_distance(a: Rgba, b: Rgba) -> i32 {
+    let r = (a.r.to_i32() - b.r.to_i32()).abs()
+    let g = (a.g.to_i32() - b.g.to_i32()).abs()
+    let bl = (a.b.to_i32() - b.b.to_i32()).abs()
+    std.num.max(std.num.max(r, g), bl)
+}
+
+/// True when the pixel belongs to a region started on `target`.
+priv fn is_similar(c: Rgba, target: Rgba, tolerance: i32) -> bool {
+    if c.a == 0 && target.a == 0 { return true }
+    (c.a.to_i32() - target.a.to_i32()).abs() <= tolerance && color_distance(c, target) <= tolerance
+}
+
+/// The region of colours like the one at (x, y), with an antialiased pixel around it.
+/// A contiguous region only grows through `within`.
+priv fn wand_mask(im: Image, x: i32, y: i32, tolerance: i32, contiguous: bool, within: Option<Mask>) -> Mask {
+    let w = im.width
+    let h = im.height
+    let marks = Mask.filled(w, h, 0)
+    if x < 0 || y < 0 || x >= w || y >= h { return marks }
+    let tol = std.num.clamp(tolerance, 0, 255)
+    let target = im.get(x, y)
+    if contiguous {
+        flood(im, mut marks, x, y, target, tol, within)
+    } else {
+        for py in 0..h {
+            for px in 0..w {
+                if is_similar(im.get(px, py), target, tol) { marks.set(px, py, 255) }
+            }
+        }
+    }
+    add_fringe(im, marks, target, tol)
+}
+
+priv fn may_enter(im: Image, marks: Mask, x: i32, y: i32, target: Rgba, tol: i32, within: Option<Mask>) -> bool {
+    if marks.get(x, y) != 0 || !is_similar(im.get(x, y), target, tol) { return false }
+    if within is .Some(m) { m.get(x, y) >= 128 } else { true }
+}
+
+/// Four-connected span fill.
+priv fn flood(im: Image, mut marks: Mask, x: i32, y: i32, target: Rgba, tol: i32, within: Option<Mask>) {
+    if !may_enter(im, marks, x, y, target, tol, within) { return }
+    let stack: Vec<(i32, i32)> = [(x, y)]
+    while stack.len() > 0 {
+        let (sx, sy) = stack.pop() ?? break
+        if marks.get(sx, sy) != 0 { continue }
+        let l = sx
+        while l > 0 && may_enter(im, marks, l - 1, sy, target, tol, within) { l = l - 1 }
+        let r = sx
+        while r + 1 < im.width && may_enter(im, marks, r + 1, sy, target, tol, within) { r = r + 1 }
+        for px in l..r + 1 { marks.set(px, sy, 255) }
+        for ny in [sy - 1, sy + 1] {
+            if ny < 0 || ny >= im.height { continue }
+            let in_run = false
+            for px in l..r + 1 {
+                let ok = may_enter(im, marks, px, ny, target, tol, within)
+                if ok && !in_run { stack.push((px, ny)) }
+                in_run = ok
+            }
+        }
+    }
+}
+
+priv fn add_fringe(im: Image, marks: Mask, target: Rgba, tol: i32) -> Mask {
+    let out = marks.duplicate()
+    let b = marks.bounds()
+    let grown = Rect.new(b.x - 1, b.y - 1, b.w + 2, b.h + 2).intersect(Rect.new(0, 0, im.width, im.height))
+    for y in grown.y..grown.y + grown.h {
+        for x in grown.x..grown.x + grown.w {
+            if marks.get(x, y) != 0 || !touches(marks, x, y) { continue }
+            let c = im.get(x, y)
+            let over = std.num.max(color_distance(c, target) - tol, 0).to_f32()
+            let alpha = unit(std.num.min(c.a, target.a))
+            out.set(x, y, to_byte((1.0 - over / FRINGE_LEVELS).clamp(0.0, 1.0) * alpha))
+        }
+    }
+    out
+}
+
+/// True when one of the eight neighbours is marked.
+priv fn touches(m: Mask, x: i32, y: i32) -> bool {
+    for dy in -1i32..2 {
+        for dx in -1i32..2 {
+            if m.get(x + dx, y + dy) != 0 { return true }
+        }
+    }
+    false
+}
+
+/// Every pixel takes the largest (or smallest) value within an octagon of radius `n`.
+/// Pixels outside the mask do not count. Growing reaches n + ceil(n/2) along
+/// diagonals, shrinking n + floor(n/2).
+priv fn morph(m: Mask, n: i32, grow: bool) -> Mask {
+    let r = std.num.clamp(n, 0, m.width + m.height)
+    // The octagon is a square of half-size `side` swept over a diamond of half-size r - side.
+    let side = if grow { (r + 1) / 2 } else { r / 2 }
+    let b = m.bounds()
+    let reach = if grow { r } else { 0 }
+    let area = Rect.new(b.x - reach, b.y - reach, b.w + 2 * reach, b.h + 2 * reach).intersect(Rect.new(0, 0, m.width, m.height))
+    let out = Mask.filled(m.width, m.height, 0)
+    if area.is_empty() { return out }
+    // One pixel of margin keeps the unselected pixels around the box in view.
+    let work = Rect.new(area.x - 1, area.y - 1, area.w + 2, area.h + 2).intersect(Rect.new(0, 0, m.width, m.height))
+    let part = m.cropped(work, 0)
+    extreme_lines(mut part, side, grow, true)
+    extreme_lines(mut part, side, grow, false)
+    for _ in 0..r - side { diamond_step(mut part, grow) }
+    for y in 0..part.height {
+        for x in 0..part.width { out.set(work.x + x, work.y + y, part.get(x, y)) }
+    }
+    out
+}
+
+/// Sliding maximum or minimum over 2·reach + 1 samples along rows or columns.
+priv fn extreme_lines(mut m: Mask, reach: i32, grow: bool, rows: bool) {
+    if reach <= 0 { return }
+    let n = if rows { m.width } else { m.height }
+    let lines = if rows { m.height } else { m.width }
+    let step = if rows { 1u64 } else { m.width.to_u64() }
+    let line = Vec.filled<u8>(n.to_u64(), 0)
+    // Indexes of the candidates, best first.
+    let queue = Vec.filled<i32>(n.to_u64(), 0)
+    for k in 0..lines {
+        let start = if rows { k.to_u64() * m.width.to_u64() } else { k.to_u64() }
+        for i in 0..n.to_u64() { line[i] = m.data[start + i * step] }
+        let head: u64 = 0
+        let tail: u64 = 0
+        let next: i32 = 0
+        for i in 0..n {
+            while next < n && next <= i + reach {
+                let v = line[next.to_u64()]
+                while tail > head && beats(v, line[queue[tail - 1].to_u64()], grow) { tail = tail - 1 }
+                queue[tail] = next
+                tail = tail + 1
+                next = next + 1
+            }
+            while queue[head] < i - reach { head = head + 1 }
+            m.data[start + i.to_u64() * step] = line[queue[head].to_u64()]
+        }
+    }
+}
+
+priv fn beats(a: u8, b: u8, grow: bool) -> bool { if grow { a >= b } else { a <= b } }
+
+/// Each pixel takes the extreme of itself and its four direct neighbours.
+priv fn diamond_step(mut m: Mask, grow: bool) {
+    let from = m.duplicate()
+    let w = m.width.to_u64()
+    let h = m.height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let v = from.data[i]
+            if x > 0 && beats(from.data[i - 1], v, grow) { v = from.data[i - 1] }
+            if x + 1 < w && beats(from.data[i + 1], v, grow) { v = from.data[i + 1] }
+            if y > 0 && beats(from.data[i - w], v, grow) { v = from.data[i - w] }
+            if y + 1 < h && beats(from.data[i + w], v, grow) { v = from.data[i + w] }
+            m.data[i] = v
+        }
+    }
+}
+
+/// Gaussian blur of the mask, `radius` the standard deviation; nothing is selected beyond the canvas.
+priv fn feather_mask(m: Mask, radius: f32) -> Mask {
+    if !(radius > 0.0) { return m.duplicate() }
+    let kernel = gaussian_kernel(radius.min(1000.0))
+    let reach = (kernel.len() / 2).to_i32()
+    let b = m.bounds()
+    let area = Rect.new(b.x - reach, b.y - reach, b.w + 2 * reach, b.h + 2 * reach).intersect(Rect.new(0, 0, m.width, m.height))
+    let out = Mask.filled(m.width, m.height, 0)
+    if area.is_empty() { return out }
+    // Rows first, over the rows that hold anything; then columns.
+    let w = area.w.to_u64()
+    let tmp = Vec.filled<f32>(w * b.h.to_u64(), 0.0)
+    for y in 0..b.h {
+        for x in 0..area.w {
+            let sum: f32 = 0.0
+            let from = std.num.max(area.x + x - reach, b.x)
+            let to = std.num.min(area.x + x + reach, b.x + b.w - 1)
+            for sx in from..to + 1 { sum = sum + m.get(sx, b.y + y).to_f32() * kernel[(sx - (area.x + x) + reach).to_u64()] }
+            tmp[y.to_u64() * w + x.to_u64()] = sum
+        }
+    }
+    for y in area.y..area.y + area.h {
+        let from = std.num.max(y - reach, b.y)
+        let to = std.num.min(y + reach, b.y + b.h - 1)
+        for x in 0..area.w {
+            let sum: f32 = 0.0
+            for sy in from..to + 1 { sum = sum + tmp[(sy - b.y).to_u64() * w + x.to_u64()] * kernel[(sy - y + reach).to_u64()] }
+            out.set(area.x + x, y, (sum + 0.5).clamp(0.0, 255.0).to_u8())
+        }
+    }
+    out
+}

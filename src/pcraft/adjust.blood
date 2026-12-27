@@ -1,0 +1,424 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/doc/src/adjust.rs, crates/format.
+// Adjustment records. A kind or setting the engine does not draw is refused, never guessed.
+namespace photobleed.pcraft
+
+priv fn as_rgb(v: std.json.Value, key: str) -> photobleed.engine.Rgb fails { Error } {
+    let n = as_numbers(v, key, 3)?
+    photobleed.engine.Rgb { r: n[0], g: n[1], b: n[2] }
+}
+
+priv fn rgb(v: std.json.Value, key: str) -> photobleed.engine.Rgb fails { Error } { as_rgb(field(v, key)?, key)? }
+
+priv fn item(v: std.json.Value, i: u64, key: str) -> view std.json.Value fails { Error } {
+    let .Some(found) = v.at_view(i) else { fail bad(key) }
+    found
+}
+
+/// The array under `key`, which must hold `count` entries.
+priv fn list_of(v: std.json.Value, key: str, count: u64) -> view std.json.Value fails { Error } {
+    let found = list(v, key)?
+    if found.len() != count { fail bad(key) }
+    found
+}
+
+priv fn levels(v: std.json.Value) -> photobleed.engine.LevelsChannel fails { Error } {
+    photobleed.engine.LevelsChannel {
+        in_black: number(v, "in_black")?, in_white: number(v, "in_white")?, gamma: number(v, "gamma")?,
+        out_black: number(v, "out_black")?, out_white: number(v, "out_white")?,
+    }
+}
+
+priv fn curve(v: std.json.Value) -> Vec<photobleed.engine.CurvePoint> fails { Error } {
+    if !v.is_array() { fail bad("Curves") }
+    let out: Vec<photobleed.engine.CurvePoint> = []
+    for i in 0..v.len() {
+        let p = item(v, i, "Curves")?
+        out.push(photobleed.engine.CurvePoint { input: number(p, "input")?, output: number(p, "output")? })
+    }
+    out
+}
+
+priv fn refuse(name: str, what: str) -> Error { Error.Unsupported { what: "\"${shown(name)}\" $what" } }
+
+priv fn rgb_space(v: std.json.Value, name: str) fails { Error } {
+    if v.get_view("space") is .Some(_) && text(v, "space")? != "Rgb" { fail refuse(name, "adjusts channels other than red, green and blue") }
+}
+
+priv fn hue_ranges(v: std.json.Value) -> Vec<photobleed.engine.HueRange> fails { Error } {
+    if v.get_view("ranges") is .None { return [] }
+    let all = list_of(v, "ranges", 6)?
+    let out: Vec<photobleed.engine.HueRange> = []
+    for i in 0u64..6 {
+        let r = item(all, i, "ranges")?
+        let b = numbers(r, "bounds", 4)?
+        out.push(photobleed.engine.HueRange {
+            hue: number(r, "hue")?, saturation: number(r, "saturation")?, lightness: number(r, "lightness")?,
+            fade_in: b[0], on_from: b[1], on_to: b[2], fade_out: b[3],
+        })
+    }
+    out
+}
+
+priv fn read_adjust(v: std.json.Value, name: str, mut s: Source) -> photobleed.engine.Adjust fails { Error } {
+    if v.as_str() is .Some(kind) {
+        if kind == "Invert" { return photobleed.engine.Adjust.Invert }
+        fail refuse(name, "is a kind of adjustment Photobleed does not have")
+    }
+    if v.len() != 1 { fail bad("adjustment") }
+    if v.get_view("BrightnessContrast") is .Some(a) {
+        return photobleed.engine.Adjust.BrightnessContrast { brightness: number(a, "brightness")?, contrast: number(a, "contrast")?, legacy: flag(a, "legacy")? }
+    }
+    if v.get_view("Levels") is .Some(a) {
+        rgb_space(a, name)?
+        let each = list_of(a, "per_channel", 3)?
+        return photobleed.engine.Adjust.Levels {
+            master: levels(field(a, "master")?)?, red: levels(item(each, 0, "per_channel")?)?,
+            green: levels(item(each, 1, "per_channel")?)?, blue: levels(item(each, 2, "per_channel")?)?,
+        }
+    }
+    if v.get_view("Curves") is .Some(a) {
+        rgb_space(a, name)?
+        let each = list_of(a, "per_channel", 3)?
+        return photobleed.engine.Adjust.Curves {
+            master: curve(field(a, "master")?)?, red: curve(item(each, 0, "per_channel")?)?,
+            green: curve(item(each, 1, "per_channel")?)?, blue: curve(item(each, 2, "per_channel")?)?,
+            pencil: flag_or(a, "pencil", false)?,
+        }
+    }
+    if v.get_view("Exposure") is .Some(a) {
+        return photobleed.engine.Adjust.Exposure { exposure: number(a, "exposure")?, offset: number(a, "offset")?, gamma: number(a, "gamma")? }
+    }
+    if v.get_view("Vibrance") is .Some(a) {
+        let vibrance = number(a, "vibrance")?
+        let saturation = number(a, "saturation")?
+        if number_or(a, "temperature", 0.0)? != 0.0 || number_or(a, "tint", 0.0)? != 0.0 {
+            fail refuse(name, "changes the colour temperature or tint")
+        }
+        // The engine draws the legacy method. Upstream leaves it only when exactly one slider is set.
+        if !flag_or(a, "use_legacy", true)? && (vibrance != 0.0) != (saturation != 0.0) {
+            fail refuse(name, "uses the current Vibrance method, which PhotoCraft draws from measured tables that Photobleed does not have")
+        }
+        return photobleed.engine.Adjust.Vibrance { vibrance: vibrance, saturation: saturation }
+    }
+    if v.get_view("HueSaturation") is .Some(a) {
+        if has(a, "inactive") { note(mut s, "the unused half of a Hue/Saturation adjustment") }
+        return photobleed.engine.Adjust.HueSaturation {
+            hue: number(a, "hue")?, saturation: number(a, "saturation")?, lightness: number(a, "lightness")?,
+            colorize: flag(a, "colorize")?, ranges: hue_ranges(a)?,
+        }
+    }
+    if v.get_view("ColorBalance") is .Some(a) {
+        return photobleed.engine.Adjust.ColorBalance {
+            shadows: rgb(a, "shadows")?, midtones: rgb(a, "midtones")?, highlights: rgb(a, "highlights")?,
+            preserve_luminosity: flag(a, "preserve_luminosity")?,
+        }
+    }
+    if v.get_view("BlackWhite") is .Some(a) {
+        let tint: Option<photobleed.engine.Rgb> = if optional(a, "tint") is .Some(t) { .Some(as_rgb(t, "tint")?) } else { .None }
+        return photobleed.engine.Adjust.BlackWhite { weights: numbers(a, "weights", 6)?, tint: tint }
+    }
+    if v.get_view("PhotoFilter") is .Some(a) {
+        return photobleed.engine.Adjust.PhotoFilter { color: rgb(a, "color")?, density: number(a, "density")?, preserve_luminosity: flag(a, "preserve_luminosity")? }
+    }
+    if v.get_view("ChannelMixer") is .Some(a) {
+        if has(a, "cmyk") { fail refuse(name, "mixes CMYK inks") }
+        let rows = list_of(a, "matrix", 3)?
+        let matrix: Vec<photobleed.engine.MixRow> = []
+        for i in 0u64..3 {
+            let n = as_numbers(item(rows, i, "matrix")?, "matrix", 4)?
+            matrix.push(photobleed.engine.MixRow { red: n[0], green: n[1], blue: n[2], constant: n[3] })
+        }
+        return photobleed.engine.Adjust.ChannelMixer { matrix: move matrix, monochrome: flag(a, "monochrome")? }
+    }
+    if v.get_view("ColorLookup") is .Some(a) {
+        let size = whole(a, "size")?
+        let lut: Vec<f32> = []
+        if optional(a, "lut") is .Some(values) {
+            if size < 2 || size > 256 { fail bad("size") }
+            lut = as_numbers(values, "lut", size * size * size * 3)?
+        } else if size > 256 { fail bad("size") }
+        if has(a, "source") { note(mut s, "the file a Color Lookup was read from") }
+        return photobleed.engine.Adjust.ColorLookup {
+            name: text(a, "name")?, lut: move lut, size: size.to_u32(),
+            tetrahedral: flag_or(a, "tetrahedral", false)?, dither: flag_or(a, "dither", false)?,
+        }
+    }
+    if v.get_view("Posterize") is .Some(a) {
+        let n = whole(a, "levels")?
+        if n > 4294967295 { fail bad("levels") }
+        return photobleed.engine.Adjust.Posterize { levels: n.to_u32() }
+    }
+    if v.get_view("Threshold") is .Some(a) { return photobleed.engine.Adjust.Threshold { level: number(a, "level")? } }
+    if v.get_view("GradientMap") is .Some(a) {
+        let from = list(a, "stops")?
+        let stops: Vec<photobleed.engine.GradientStop> = []
+        for i in 0..from.len() {
+            let stop = item(from, i, "stops")?
+            if stop.len() != 2 { fail bad("stops") }
+            let c = as_rgb(item(stop, 1, "stops")?, "stops")?
+            stops.push(photobleed.engine.GradientStop {
+                position: as_number(item(stop, 0, "stops")?, "stops")?,
+                color: photobleed.engine.Rgb { r: to_encoded(c.r), g: to_encoded(c.g), b: to_encoded(c.b) },
+            })
+        }
+        if has(a, "source") { note(mut s, "the editable stops of a Gradient Map") }
+        return photobleed.engine.Adjust.GradientMap { stops: move stops, reverse: flag(a, "reverse")?, dither: flag_or(a, "dither", false)? }
+    }
+    if v.get_view("SelectiveColor") is .Some(a) {
+        let rows = list_of(a, "adjustments", 9)?
+        let shifts: Vec<photobleed.engine.InkShift> = []
+        for i in 0u64..9 {
+            let n = as_numbers(item(rows, i, "adjustments")?, "adjustments", 4)?
+            shifts.push(photobleed.engine.InkShift { cyan: n[0], magenta: n[1], yellow: n[2], black: n[3] })
+        }
+        return photobleed.engine.Adjust.SelectiveColor { relative: flag(a, "relative")?, adjustments: move shifts }
+    }
+    fail refuse(name, "is a kind of adjustment Photobleed does not have")
+}
+
+// Upstream keeps gradient stops in linear light, the engine in encoded sRGB (crates/color/src/convert.rs).
+priv fn to_encoded(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+priv fn to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+// Writing.
+
+/// JSON has no NaN or infinity, and upstream refuses to save them.
+priv fn put(mut w: std.json.Writer, v: f32) fails { Error } {
+    if !(v.abs() <= 3.4028235e38) { fail Error.Invalid { what: "a setting is not a finite number" } }
+    w.f32(v)
+}
+
+priv fn put_field(mut w: std.json.Writer, key: str, v: f32) fails { Error } {
+    w.key(key)
+    put(mut w, v)?
+}
+
+priv fn put_all(mut w: std.json.Writer, values: [f32]) fails { Error } {
+    w.begin_array()
+    for v in values { put(mut w, v)? }
+    w.end_array()
+}
+
+priv fn put_rgb(mut w: std.json.Writer, key: str, c: photobleed.engine.Rgb) fails { Error } {
+    w.key(key)
+    put_all(mut w, [c.r, c.g, c.b])?
+}
+
+priv fn put_levels(mut w: std.json.Writer, l: photobleed.engine.LevelsChannel) fails { Error } {
+    w.begin_object()
+    put_field(mut w, "in_black", l.in_black)?
+    put_field(mut w, "in_white", l.in_white)?
+    put_field(mut w, "gamma", l.gamma)?
+    put_field(mut w, "out_black", l.out_black)?
+    put_field(mut w, "out_white", l.out_white)?
+    w.end_object()
+}
+
+priv fn put_curve(mut w: std.json.Writer, points: Vec<photobleed.engine.CurvePoint>) fails { Error } {
+    w.begin_array()
+    for p in points {
+        w.begin_object()
+        put_field(mut w, "input", p.input)?
+        put_field(mut w, "output", p.output)?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Upstream always stores six ranges; ours may be empty, meaning all neutral.
+priv fn put_ranges(mut w: std.json.Writer, ranges: Vec<photobleed.engine.HueRange>) fails { Error } {
+    if ranges.len() != 0 && ranges.len() != 6 { fail Error.Invalid { what: "Hue/Saturation needs six colour ranges" } }
+    w.begin_array()
+    for i in 0u64..6 {
+        let c = 60.0f32 * i.to_f32()
+        let r = if ranges.len() == 6 { ranges[i] } else {
+            photobleed.engine.HueRange { hue: 0.0, saturation: 0.0, lightness: 0.0, fade_in: c - 45.0, on_from: c - 15.0, on_to: c + 15.0, fade_out: c + 45.0 }
+        }
+        w.begin_object()
+        put_field(mut w, "hue", r.hue)?
+        put_field(mut w, "saturation", r.saturation)?
+        put_field(mut w, "lightness", r.lightness)?
+        w.key("bounds")
+        put_all(mut w, [r.fade_in, r.on_from, r.on_to, r.fade_out])?
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_hue(mut w: std.json.Writer, hue: f32, saturation: f32, lightness: f32, colorize: bool, ranges: Vec<photobleed.engine.HueRange>) fails { Error } {
+    w.key("HueSaturation")
+    w.begin_object()
+    put_field(mut w, "hue", hue)?
+    put_field(mut w, "saturation", saturation)?
+    put_field(mut w, "lightness", lightness)?
+    w.field_bool("colorize", colorize)
+    w.key("ranges")
+    put_ranges(mut w, ranges)?
+    w.field_null("inactive")
+    w.end_object()
+}
+
+priv fn write_adjust(mut w: std.json.Writer, a: photobleed.engine.Adjust) fails { Error } {
+    if a is .Invert { w.str("Invert"); return }
+    w.begin_object()
+    match a {
+        .Invert => {},
+        .BrightnessContrast { brightness, contrast, legacy } => {
+            w.key("BrightnessContrast")
+            w.begin_object()
+            put_field(mut w, "brightness", brightness)?
+            put_field(mut w, "contrast", contrast)?
+            w.field_bool("legacy", legacy)
+            w.end_object()
+        },
+        .Levels { master, red, green, blue } => {
+            w.key("Levels")
+            w.begin_object()
+            w.key("master")
+            put_levels(mut w, master)?
+            w.key("per_channel")
+            w.begin_array()
+            put_levels(mut w, red)?
+            put_levels(mut w, green)?
+            put_levels(mut w, blue)?
+            w.end_array()
+            w.field_str("space", "Rgb")
+            w.key("black")
+            put_levels(mut w, photobleed.engine.LevelsChannel.identity())?
+            w.end_object()
+        },
+        .Curves { master, red, green, blue, pencil } => {
+            w.key("Curves")
+            w.begin_object()
+            w.key("master")
+            put_curve(mut w, master)?
+            w.key("per_channel")
+            w.begin_array()
+            put_curve(mut w, red)?
+            put_curve(mut w, green)?
+            put_curve(mut w, blue)?
+            w.end_array()
+            w.field_str("space", "Rgb")
+            w.key("black")
+            w.begin_array()
+            w.end_array()
+            w.field_bool("pencil", pencil)
+            w.end_object()
+        },
+        .Exposure { exposure, offset, gamma } => {
+            w.key("Exposure")
+            w.begin_object()
+            put_field(mut w, "exposure", exposure)?
+            put_field(mut w, "offset", offset)?
+            put_field(mut w, "gamma", gamma)?
+            w.end_object()
+        },
+        .Vibrance { vibrance, saturation } => {
+            w.key("Vibrance")
+            w.begin_object()
+            put_field(mut w, "vibrance", vibrance)?
+            put_field(mut w, "saturation", saturation)?
+            put_field(mut w, "temperature", 0.0)?
+            put_field(mut w, "tint", 0.0)?
+            w.field_bool("use_legacy", true)
+            w.end_object()
+        },
+        .HueSaturation { hue, saturation, lightness, colorize, ranges } => put_hue(mut w, hue, saturation, lightness, colorize, ranges)?,
+        // Upstream has no Desaturate layer. Hue/Saturation at -100 also leaves the HSL lightness.
+        .Grayscale => put_hue(mut w, 0.0, -100.0, 0.0, false, [])?,
+        .ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            w.key("ColorBalance")
+            w.begin_object()
+            put_rgb(mut w, "shadows", shadows)?
+            put_rgb(mut w, "midtones", midtones)?
+            put_rgb(mut w, "highlights", highlights)?
+            w.field_bool("preserve_luminosity", preserve_luminosity)
+            w.end_object()
+        },
+        .BlackWhite { weights, tint } => {
+            if weights.len() != 6 { fail Error.Invalid { what: "Black & White needs six weights" } }
+            w.key("BlackWhite")
+            w.begin_object()
+            w.key("weights")
+            put_all(mut w, weights)?
+            if tint is .Some(c) { put_rgb(mut w, "tint", c)? } else { w.field_null("tint") }
+            w.end_object()
+        },
+        .PhotoFilter { color, density, preserve_luminosity } => {
+            w.key("PhotoFilter")
+            w.begin_object()
+            put_rgb(mut w, "color", color)?
+            put_field(mut w, "density", density)?
+            w.field_bool("preserve_luminosity", preserve_luminosity)
+            w.end_object()
+        },
+        .ChannelMixer { matrix, monochrome } => {
+            if matrix.len() != 3 { fail Error.Invalid { what: "Channel Mixer needs three rows" } }
+            w.key("ChannelMixer")
+            w.begin_object()
+            w.key("matrix")
+            w.begin_array()
+            for m in matrix { put_all(mut w, [m.red, m.green, m.blue, m.constant])? }
+            w.end_array()
+            w.field_bool("monochrome", monochrome)
+            w.end_object()
+        },
+        .ColorLookup { name, lut, size, tetrahedral, dither } => {
+            let n = size.to_u64()
+            if lut.len() != 0 && (n < 2 || n > 256 || lut.len() != n * n * n * 3) {
+                fail Error.Invalid { what: "a Color Lookup table has the wrong length" }
+            }
+            w.key("ColorLookup")
+            w.begin_object()
+            w.field_str("name", name)
+            w.key("lut")
+            if lut.len() == 0 { w.null() } else { put_all(mut w, lut)? }
+            w.field_u64("size", n)
+            w.field_bool("tetrahedral", tetrahedral)
+            w.field_bool("dither", dither)
+            w.end_object()
+        },
+        .Posterize { levels } => {
+            w.key("Posterize")
+            w.begin_object()
+            w.field_u64("levels", levels.to_u64())
+            w.end_object()
+        },
+        .Threshold { level } => {
+            w.key("Threshold")
+            w.begin_object()
+            put_field(mut w, "level", level)?
+            w.end_object()
+        },
+        .GradientMap { stops, reverse, dither } => {
+            w.key("GradientMap")
+            w.begin_object()
+            w.key("stops")
+            w.begin_array()
+            for s in stops {
+                w.begin_array()
+                put(mut w, s.position)?
+                put_all(mut w, [to_linear(s.color.r), to_linear(s.color.g), to_linear(s.color.b)])?
+                w.end_array()
+            }
+            w.end_array()
+            w.field_bool("reverse", reverse)
+            w.field_bool("dither", dither)
+            w.end_object()
+        },
+        .SelectiveColor { relative, adjustments } => {
+            if adjustments.len() != 9 { fail Error.Invalid { what: "Selective Color needs nine entries" } }
+            w.key("SelectiveColor")
+            w.begin_object()
+            w.field_bool("relative", relative)
+            w.key("adjustments")
+            w.begin_array()
+            for k in adjustments { put_all(mut w, [k.cyan, k.magenta, k.yellow, k.black])? }
+            w.end_array()
+            w.end_object()
+        },
+    }
+    w.end_object()
+}

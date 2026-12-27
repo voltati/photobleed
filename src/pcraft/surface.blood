@@ -1,0 +1,233 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/format.
+// Tiles to pixels. Each tile is a zstd frame named by the BLAKE3 of its 256 x 256 samples.
+namespace photobleed.pcraft
+
+priv struct Source {
+    archive: zip.Archive,
+    options: zip.Options,
+    /// Bytes of pixels that may still be decoded.
+    budget: u64,
+    dropped: Vec<str>,
+    width: i32,
+    height: i32,
+}
+
+priv struct Tile { tx: i32, ty: i32, hash: str }
+
+priv fn note(mut s: Source, what: str) {
+    if !s.dropped.contains(what) { s.dropped.push(what.clone()) }
+}
+
+priv fn charge(mut s: Source, bytes: u64) fails { Error } {
+    if bytes > s.budget { fail Error.TooLarge { what: "its pixels need too much memory" } }
+    s.budget = s.budget - bytes
+}
+
+/// The checked samples of one tile.
+priv fn tile(s: Source, hash: str, bytes: u64) -> Vec<u8> fails { Error } {
+    let .Some(at) = s.archive.find("tiles/$hash.zst") else { fail Error.Corrupt { what: "a tile is missing" } }
+    if s.archive.entries()[at].uncompressed_size > bytes + bytes / 8 + 4096 { fail Error.Corrupt { what: "a tile is too long" } }
+    let packed = try { s.archive.bytes_at(at, s.options)? } catch { _ => fail Error.Corrupt { what: "a tile cannot be read" } }
+    let plain = try { std.compress.zstd.decompress(packed, bytes)? } catch { _ => fail Error.Corrupt { what: "a tile cannot be unpacked" } }
+    if plain.len() != bytes { fail Error.Corrupt { what: "a tile has the wrong size" } }
+    if std.enc.hex_32(std.hash.blake3(plain)) != hash { fail Error.Corrupt { what: "a tile does not match its checksum" } }
+    plain
+}
+
+/// Checks the format and answers the default pixel.
+priv fn default_pixel(surface: std.json.Value, mode: str, alpha: Option<bool>) -> Vec<u8> fails { Error } {
+    let format = field(surface, "format")?
+    if text(format, "mode")? != mode { fail Error.Unsupported { what: "a layer is not in $mode" } }
+    if text(format, "sample")? != "U8" { fail Error.Unsupported { what: "a layer is not 8 bits per channel" } }
+    let with_alpha = flag(format, "alpha")?
+    if alpha is .Some(want) && want != with_alpha { fail bad("alpha") }
+    let size: u64 = (if mode == "Rgb" { 3u64 } else { 1u64 }) + (if with_alpha { 1u64 } else { 0u64 })
+    let hex = text(surface, "default")?
+    if hex.len() != size * 2 { fail bad("default") }
+    try { std.enc.hex_decode_vec(hex)? } catch { std.Malformed => fail bad("default") }
+}
+
+priv fn tile_list(surface: std.json.Value) -> Vec<Tile> fails { Error } {
+    let refs = list(surface, "tiles")?
+    let out: Vec<Tile> = []
+    let seen: Map<i64, bool> = Map.new()
+    for i in 0..refs.len() {
+        let .Some(r) = refs.at_view(i) else { fail bad("tiles") }
+        let tx = signed(r, "tx")?
+        let ty = signed(r, "ty")?
+        if tx < TILE_MIN || tx > TILE_MAX || ty < TILE_MIN || ty > TILE_MAX { fail Error.Corrupt { what: "a tile is out of range" } }
+        let hash = text(r, "hash")?
+        if hash.len() != 64 || !std.enc.is_lower_hex(hash) { fail bad("hash") }
+        let place = ty * 33554432 + tx
+        if seen.contains(place) { fail Error.Corrupt { what: "two tiles share a place" } }
+        seen.put(place, true)
+        out.push(Tile { tx: tx.to_i32(), ty: ty.to_i32(), hash: move hash })
+    }
+    out
+}
+
+priv fn tile_rect(t: Tile) -> photobleed.engine.Rect { photobleed.engine.Rect.new(t.tx * TILE, t.ty * TILE, TILE, TILE) }
+
+/// Copies the part of a tile that lies in `to`. `to` covers `area`; pixels are `size` bytes in both.
+priv fn place_tile(mut to: Vec<u8>, area: photobleed.engine.Rect, samples: Vec<u8>, tile: photobleed.engine.Rect, size: u64) {
+    let part = tile.intersect(area)
+    for row in 0..part.h {
+        let from = ((part.y - tile.y + row).to_u64() * TILE.to_u64() + (part.x - tile.x).to_u64()) * size
+        let at = ((part.y - area.y + row).to_u64() * area.w.to_u64() + (part.x - area.x).to_u64()) * size
+        to.copy_from_slice(at, samples.view_of(), from, part.w.to_u64() * size)
+    }
+}
+
+priv fn with_alpha(rgb: Vec<u8>) -> Vec<u8> {
+    let n = rgb.len() / 3
+    let out: Vec<u8> = Vec.filled<u8>(n * 4, 255)
+    for i in 0..n {
+        out[i * 4] = rgb[i * 3]
+        out[i * 4 + 1] = rgb[i * 3 + 1]
+        out[i * 4 + 2] = rgb[i * 3 + 2]
+    }
+    out
+}
+
+priv fn all_zero(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+priv fn column_is_zero(im: photobleed.engine.Image, x: i32, top: i32, bottom: i32) -> bool {
+    for y in top..bottom {
+        let i = (y.to_u64() * im.width.to_u64() + x.to_u64()) * 4
+        if !all_zero(im.pixels.view_of()[i..i + 4]) { return false }
+    }
+    true
+}
+
+/// The box around every pixel that is not four zero bytes. Colour under zero alpha counts as content.
+priv fn stored_bounds(im: photobleed.engine.Image) -> photobleed.engine.Rect {
+    let line = im.width.to_u64() * 4
+    let top: i32 = 0
+    while top < im.height && all_zero(im.pixels.view_of()[top.to_u64() * line..(top.to_u64() + 1) * line]) { top = top + 1 }
+    if top == im.height { return photobleed.engine.Rect.new(0, 0, 0, 0) }
+    let bottom = im.height
+    while all_zero(im.pixels.view_of()[(bottom.to_u64() - 1) * line..bottom.to_u64() * line]) { bottom = bottom - 1 }
+    let left: i32 = 0
+    while column_is_zero(im, left, top, bottom) { left = left + 1 }
+    let right = im.width
+    while column_is_zero(im, right - 1, top, bottom) { right = right - 1 }
+    photobleed.engine.Rect.new(left, top, right - left, bottom - top)
+}
+
+priv struct Placed { image: photobleed.engine.Image, x: i32, y: i32 }
+
+/// A pixel layer's surface, cut to its content. An empty one is 0 x 0.
+priv fn raster(mut s: Source, surface: std.json.Value) -> Placed fails { Error } {
+    let back = default_pixel(surface, "Rgb", .None)?
+    let opaque = back.len() == 3
+    let filled = opaque || back[3] != 0
+    let tiles = tile_list(surface)?
+    let area = if filled { photobleed.engine.Rect.new(0, 0, s.width, s.height) } else { photobleed.engine.Rect.new(0, 0, 0, 0) }
+    for t in tiles {
+        // Checked first: Rect.union clamps far coordinates.
+        if t.tx.abs() > 200000 || t.ty.abs() > 200000 { fail Error.TooLarge { what: "a layer reaches too far from the canvas" } }
+        area = area.union(tile_rect(t))
+    }
+    if area.is_empty() { return Placed { image: photobleed.engine.Image.new(0, 0), x: 0, y: 0 } }
+    // `area` ends on tile borders, so it can be up to two tiles larger than the largest layer.
+    if area.w > MAX_SPAN || area.h > MAX_SPAN { fail Error.TooLarge { what: "a layer is too wide or too high" } }
+    charge(mut s, area.w.to_u64() * area.h.to_u64() * 4)?
+    let im = if filled {
+        let a: u8 = if opaque { 255 } else { back[3] }
+        photobleed.engine.Image.filled(area.w, area.h, photobleed.engine.Rgba { r: back[0], g: back[1], b: back[2], a: a })
+    } else { photobleed.engine.Image.new(area.w, area.h) }
+    for t in tiles {
+        let raw = tile(s, t.hash, 65536 * back.len())?
+        let samples = if opaque { with_alpha(raw) } else { move raw }
+        place_tile(mut im.pixels, area, samples, tile_rect(t), 4)
+    }
+    if filled {
+        if photobleed.engine.valid_size(area.w, area.h) { return Placed { image: move im, x: area.x, y: area.y } }
+        note(mut s, "layer pixels outside the canvas")
+        return Placed { image: im.cropped(photobleed.engine.Rect.new(-area.x, -area.y, s.width, s.height)), x: 0, y: 0 }
+    }
+    let tight = stored_bounds(im)
+    if tight.is_empty() { return Placed { image: photobleed.engine.Image.new(0, 0), x: 0, y: 0 } }
+    if !photobleed.engine.valid_size(tight.w, tight.h) { fail Error.TooLarge { what: "a layer is too wide or too high" } }
+    if tight.w == area.w && tight.h == area.h { return Placed { image: move im, x: area.x, y: area.y } }
+    Placed { image: im.cropped(tight), x: area.x + tight.x, y: area.y + tight.y }
+}
+
+/// The box around the values in `area` that lie off a `w` x `h` canvas and differ from `back`.
+pub fn stray(values: [u8], area: photobleed.engine.Rect, w: i32, h: i32, back: u8) -> photobleed.engine.Rect {
+    let x0 = area.x + area.w
+    let x1 = area.x - 1
+    let y0 = area.y + area.h
+    let y1 = area.y - 1
+    for y in area.y..area.y + area.h {
+        let line = (y - area.y).to_u64() * area.w.to_u64()
+        let inside = y >= 0 && y < h
+        let x = area.x
+        while x < area.x + area.w {
+            if inside && x >= 0 && x < w { x = w; continue }
+            if values[line + (x - area.x).to_u64()] != back {
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x)
+                y0 = std.num.min(y0, y)
+                y1 = y
+            }
+            x = x + 1
+        }
+    }
+    if x1 < x0 { return photobleed.engine.Rect.new(0, 0, 0, 0) }
+    photobleed.engine.Rect.new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+}
+
+/// Copies the values of `area` that lie off the canvas into `part`.
+pub fn keep_stray(mut part: photobleed.engine.MaskPart, values: [u8], area: photobleed.engine.Rect, w: i32, h: i32) {
+    let to = part.rect
+    let both = area.intersect(to)
+    for y in both.y..both.y + both.h {
+        for x in both.x..both.x + both.w {
+            if y >= 0 && y < h && x >= 0 && x < w { continue }
+            let from = (y - area.y).to_u64() * area.w.to_u64() + (x - area.x).to_u64()
+            part.data[(y - to.y).to_u64() * to.w.to_u64() + (x - to.x).to_u64()] = values[from]
+        }
+    }
+}
+
+/// A grayscale surface as a mask. A selection ends at the canvas, a layer mask does not.
+priv fn plane(mut s: Source, surface: std.json.Value, selection: bool) -> photobleed.engine.Mask fails { Error } {
+    let back = default_pixel(surface, "Grayscale", .Some(false))?
+    let tiles = tile_list(surface)?
+    charge(mut s, s.width.to_u64() * s.height.to_u64() + tiles.len() * 65536)?
+    let out = photobleed.engine.Mask.filled(s.width, s.height, back[0])
+    let canvas = photobleed.engine.Rect.new(0, 0, s.width, s.height)
+    let far = photobleed.engine.Rect.new(0, 0, 0, 0)
+    let spilling: Vec<Tile> = []
+    for t in tiles {
+        // Every tile is read, so damage outside the canvas is reported too.
+        let samples = tile(s, t.hash, 65536)?
+        let place = tile_rect(t)
+        place_tile(mut out.data, canvas, samples, place, 1)
+        let r = stray(samples, place, s.width, s.height, back[0])
+        if r.is_empty() { continue }
+        // Checked first: Rect.union clamps far coordinates.
+        if !selection && (t.tx.abs() > 200000 || t.ty.abs() > 200000) { fail Error.TooLarge { what: "a mask reaches too far from the canvas" } }
+        far = far.union(r)
+        spilling.push(t.clone())
+    }
+    if selection {
+        out.outside = 0
+        if !far.is_empty() { note(mut s, "the selection outside the canvas") }
+        return out
+    }
+    if far.is_empty() { return out }
+    if !photobleed.engine.valid_size(far.w, far.h) { fail Error.TooLarge { what: "a mask is too wide or too high" } }
+    let size = far.w.to_u64() * far.h.to_u64()
+    charge(mut s, size)?
+    let part = photobleed.engine.MaskPart { rect: far, data: Vec.filled<u8>(size, back[0]) }
+    for t in spilling { keep_stray(mut part, tile(s, t.hash, 65536)?, tile_rect(t), s.width, s.height) }
+    out.beyond = .Some(move part)
+    out
+}

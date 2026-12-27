@@ -1,0 +1,205 @@
+namespace photobleed.formats
+
+// PBLD version 3. Big-endian, size-prefixed UTF-8 JSON records followed by
+// raw or Zstandard-compressed RGBA8 and mask bytes. The final CRC covers
+// every preceding byte. Version 1 had no compression or payload prefixes.
+// Version 3 adds a background flag after LayerInfo. Each mask plane is now
+// followed by its default byte, a presence flag and optional off-canvas data.
+@derive(std.Json)
+priv struct Header {
+    name: str, width: i32, height: i32, dpi: f32, active: u64, next_id: u64, count: u64, selection: bool
+}
+
+@derive(std.Json)
+priv struct LayerInfo {
+    id: u64, name: str, parent: u64, x: i32, y: i32, width: i32, height: i32,
+    mask: bool, mask_enabled: bool, visible: bool, locked: bool, clipped: bool,
+    opacity: f32, fill: f32, blend: photobleed.engine.BlendMode
+}
+
+priv fn put_json<T: std.Json>(mut out: Vec<u8>, value: T) fails { Error } {
+    let s = std.json.encode(value)
+    if s.len() > 16777216 { fail .Size }
+    out.push_u32_be(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+priv fn get_json<T: std.Json>(mut r: std.bytes.Reader) -> T fails { Error } {
+    let src = block(mut r)?
+    if src.len() > 16777216 { fail .Size }
+    std.json.decode_bytes<T>(src) ?? fail .Corrupt
+}
+
+priv fn payload(mut out: Vec<u8>, pixels: [u8]) fails { Error } {
+    if pixels.len() > 1024 {
+        let packed = std.compress.zstd.compress(pixels)
+        if packed.len() < pixels.len() {
+            if packed.len() + out.len() + 8 > BYTE_LIMIT { fail .Size }
+            out.push_u32_be(packed.len().to_u32())
+            out.push_bytes(packed)
+            return
+        }
+    }
+    if pixels.len() + out.len() + 8 > BYTE_LIMIT { fail .Size }
+    out.push_u32_be(0)
+    out.push_bytes(pixels)
+}
+
+@derive(std.Json)
+priv struct MaskBounds { x: i32, y: i32, w: i32, h: i32 }
+
+priv fn part_size(x: i32, y: i32, w: i32, h: i32) -> u64 fails { Error } {
+    check_size(w, h)?
+    if x < -100000000 || x > 100000000 || y < -100000000 || y > 100000000 { fail .Size }
+    w.to_u64() * h.to_u64()
+}
+
+priv fn mask_size(m: photobleed.engine.Mask, w: i32, h: i32) -> u64 fails { Error } {
+    if m.width != w || m.height != h || m.data.len() != w.to_u64() * h.to_u64() { fail .Corrupt }
+    if m.beyond is .Some(part) {
+        let r = part.rect
+        if part.data.len() != part_size(r.x, r.y, r.w, r.h)? { fail .Corrupt }
+        return m.data.len() + part.data.len()
+    }
+    m.data.len()
+}
+
+priv fn put_mask(mut out: Vec<u8>, m: photobleed.engine.Mask) fails { Error } {
+    payload(mut out, m.data)?
+    out.push(m.outside)
+    if m.beyond is .Some(part) {
+        out.push(1)
+        let r = part.rect
+        put_json(mut out, MaskBounds { x: r.x, y: r.y, w: r.w, h: r.h })?
+        payload(mut out, part.data)?
+    } else { out.push(0) }
+}
+
+priv fn read_flag(mut r: std.bytes.Reader) -> bool fails { Error } {
+    let v = r.u8() ?? fail .Corrupt
+    if v > 1 { fail .Corrupt }
+    v == 1
+}
+
+priv fn check_project(doc: photobleed.engine.Document) fails { Error } {
+    check_size(doc.width, doc.height)?
+    if doc.layers.len() > 4096 || doc.next_id == 0 || doc.next_id > 9007199254740991 { fail .Size }
+    if !doc.dpi.is_finite() || doc.dpi <= 0.0 || doc.dpi > 30000.0 { fail .Corrupt }
+    if doc.active != 0 && doc.index_of(doc.active).is_none() { fail .Corrupt }
+    let total = if doc.selection is .Some(m) { mask_size(m, doc.width, doc.height)? } else { 0u64 }
+    // Groups follow their children. Walk backwards so each parent's depth
+    // is known, and bound recursion before handing data to the compositor.
+    let depths = Vec.filled(doc.layers.len(), 1u64)
+    let i = doc.layers.len()
+    while i > 0 {
+        i -= 1
+        let l = doc.layers[i]
+        if l.id == 0 || l.id >= doc.next_id || doc.index_of(l.id) != .Some(i) { fail .Corrupt }
+        if l.parent != 0 {
+            let parent = doc.index_of(l.parent) ?? fail .Corrupt
+            if parent <= i || !doc.layers[parent].is_group() { fail .Corrupt }
+            if depths[parent] >= 64 { fail .Size }
+            depths[i] = depths[parent] + 1
+        }
+        if l.x < -10000000 || l.x > 10000000 || l.y < -10000000 || l.y > 10000000 { fail .Size }
+        if !l.opacity.is_finite() || !l.fill.is_finite() || l.opacity < 0.0 || l.opacity > 1.0 || l.fill < 0.0 || l.fill > 1.0 { fail .Corrupt }
+        if l.is_pixel() && (l.image.width != 0 || l.image.height != 0) { check_size(l.image.width, l.image.height)? }
+        else if l.image.width != 0 || l.image.height != 0 { fail .Corrupt }
+        if l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
+        total += l.image.pixels.len()
+        if l.mask is .Some(m) { total += mask_size(m, doc.width, doc.height)? }
+        if total > BYTE_LIMIT { fail .Size }
+    }
+}
+
+fn encode_project(doc: photobleed.engine.Document) -> Vec<u8> fails { Error } {
+    check_project(doc)?
+    let out = Vec.new<u8>()
+    out.push_bytes(b"PBLD")
+    out.push_u32_be(3)
+    put_json(mut out, Header { name: doc.name.clone(), width: doc.width, height: doc.height, dpi: doc.dpi,
+        active: doc.active, next_id: doc.next_id, count: doc.layers.len(), selection: doc.selection.is_some() })?
+    if doc.selection is .Some(m) { put_mask(mut out, m)? }
+    for l in doc.layers {
+        put_json(mut out, LayerInfo { id: l.id, name: l.name.clone(), parent: l.parent, x: l.x, y: l.y,
+            width: l.image.width, height: l.image.height, mask: l.mask.is_some(), mask_enabled: l.mask_enabled,
+            visible: l.visible, locked: l.locked, clipped: l.clipped, opacity: l.opacity, fill: l.fill, blend: l.blend })?
+        out.push(if l.background { 1 } else { 0 })
+        put_json(mut out, l.kind)?
+        payload(mut out, l.image.pixels)?
+        if l.mask is .Some(m) { put_mask(mut out, m)? }
+    }
+    if out.len() + 4 > BYTE_LIMIT { fail .Size }
+    let crc = std.hash.crc32(out)
+    out.push_u32_be(crc)
+    out
+}
+
+priv fn take_pixels(mut r: std.bytes.Reader, n: u64, version: u32, mut budget: u64) -> Vec<u8> fails { Error } {
+    if n > budget { fail .Size }
+    budget -= n
+    if version >= 2 {
+        let size = (r.u32_be() ?? fail .Corrupt).to_u64()
+        if size > 0 {
+            let frame = r.take(size) ?? fail .Corrupt
+            let raw = std.compress.zstd.decompress(frame, n) ?? fail .Corrupt
+            if raw.len() != n { fail .Corrupt }
+            return raw
+        }
+    }
+    let bytes = r.take(n) ?? fail .Corrupt
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn get_mask(mut r: std.bytes.Reader, w: i32, h: i32, present: bool, selection: bool, version: u32, mut budget: u64) -> Option<photobleed.engine.Mask> fails { Error } {
+    if !present { return .None }
+    let data = take_pixels(mut r, w.to_u64() * h.to_u64(), version, mut budget)?
+    // Older builds inferred the layer mask default from the top left pixel.
+    let outside = if version >= 3 { r.u8() ?? fail .Corrupt } else if selection { 0u8 } else { data[0] }
+    let mask = photobleed.engine.Mask { width: w, height: h, data: move data, outside: outside }
+    if version >= 3 && read_flag(mut r)? {
+        let b = get_json<MaskBounds>(mut r)?
+        let n = part_size(b.x, b.y, b.w, b.h)?
+        let extra = take_pixels(mut r, n, version, mut budget)?
+        mask.beyond = .Some(move photobleed.engine.MaskPart {
+            rect: photobleed.engine.Rect.new(b.x, b.y, b.w, b.h), data: move extra })
+    }
+    .Some(move mask)
+}
+
+fn decode_project(bytes: [u8]) -> photobleed.engine.Document fails { Error } {
+    if bytes.len() < 12 || !tag(bytes, 0, b"PBLD") { fail .Corrupt }
+    let end = bytes.len() - 4
+    let crc = std.bytes.Reader.new(bytes[end..])
+    if crc.u32_be() != .Some(std.hash.crc32(bytes[..end])) { fail .Corrupt }
+    let r = std.bytes.Reader.new(bytes[4..end])
+    let version = r.u32_be() ?? fail .Corrupt
+    let budget = BYTE_LIMIT
+    if version < 1 || version > 3 { fail .Unsupported("newer Photobleed project version") }
+    let h = get_json<Header>(mut r)?
+    check_size(h.width, h.height)?
+    if h.count > 4096 { fail .Size }
+    let doc = photobleed.engine.Document.new(h.width, h.height) ?? fail .Size
+    doc.name = h.name.clone()
+    doc.next_id = h.next_id
+    doc.active = h.active
+    doc.dpi = h.dpi
+    doc.selection = get_mask(mut r, h.width, h.height, h.selection, true, version, mut budget)?
+    for _ in 0..h.count {
+        let l = get_json<LayerInfo>(mut r)?
+        let background = version >= 3 && read_flag(mut r)?
+        let kind = get_json<photobleed.engine.LayerKind>(mut r)?
+        if l.width != 0 || l.height != 0 { check_size(l.width, l.height)? }
+        let pixels = take_pixels(mut r, l.width.to_u64() * l.height.to_u64() * 4, version, mut budget)?
+        let mask = get_mask(mut r, h.width, h.height, l.mask, false, version, mut budget)?
+        let image = photobleed.engine.Image { width: l.width, height: l.height, pixels: move pixels }
+        doc.layers.push(move photobleed.engine.Layer { id: l.id, name: l.name.clone(), kind: move kind, parent: l.parent,
+            x: l.x, y: l.y, image: move image, mask: move mask, mask_enabled: l.mask_enabled, visible: l.visible,
+            locked: l.locked, background: background, clipped: l.clipped, opacity: l.opacity, fill: l.fill, blend: l.blend })
+    }
+    if r.remaining() != 0 { fail .Corrupt }
+    check_project(doc)?
+    doc
+}

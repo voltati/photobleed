@@ -1,0 +1,57 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft apps/photocraft-cli/src/batch.rs and engine-core/src/cmd/image_cmds/tests.rs.
+namespace photobleed.cli
+
+test "Batch skips recorded saves and view changes without skipping edits or unknown commands" {
+    let list = std.json.Value.parse("[[\"image.adjustments.invert\",{}],[\"file.save\",{}],\"file.saveAs\",\"file.saveACopy\",\"file.export.exportAs\",\"view.actualPixels\",\"view.zoomIn\",\"view.zoomOut\",{\"command\":\"view.fitOnScreen\"}]")?
+    let steps = actions(list, "")?
+    assert steps.len() == 1 && steps[0].id == "image.adjustments.invert"
+    provide { std.sys.Host } {
+        let doc = photobleed.engine.Document.with_background(3, 2, photobleed.engine.Rgba.white())?
+        let edited = execute(move doc, steps, false)?
+        assert edited.composite().get(0, 0) == photobleed.engine.Rgba.black()
+    }
+    let set = object("{\"actions\":[{\"name\":\"Example\",\"steps\":[\"file.save\",\"view.unknown\",\"file.unknown\"]}]}")?
+    let rest = actions(set, "Example")?
+    assert rest.len() == 2 && rest[0].id == "view.unknown" && rest[1].id == "file.unknown"
+}
+
+test "A recursive batch ignores its previous outputs but keeps similarly named folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in/sub/out")?
+        std.sys.Fs.make_dir_all("/in/sub/outside")?
+        std.sys.write_text("/in/a.png", "a")?
+        std.sys.write_text("/in/sub/outside/b.png", "b")?
+        let b = batch_options(["batch", "--recursive", "--in", "/in", "--out", "/in/sub/out", "--actions", "/steps.json"])?
+        let first = jobs(b)?
+        assert first.len() == 2 && first[0].src == "/in/a.png" && first[1].src == "/in/sub/outside/b.png"
+        for job in first { std.sys.write_text(job.dst, "previous output")? }
+        let second = jobs(b)?
+        assert second.len() == 2 && second[0].src == first[0].src && second[1].src == first[1].src
+        b.output = "/in"
+        assert (try jobs(b)).is_err()
+        b.in_place = true
+        b.recursive = false
+        assert jobs(b)?.len() == 1
+    }
+}
+
+test "PhotoCraft crop rounds all four values and rectangle aliases rect" {
+    let crop = object("{\"x\":2.5,\"y\":0.6,\"width\":20.5,\"height\":9.5}")?
+    assert rectangle(crop)? == photobleed.engine.Rect.new(3, 1, 21, 10)
+    let negative = object("{\"x\":-2.5,\"y\":0.499999999,\"width\":0.5,\"height\":1}")?
+    assert rectangle(negative)? == photobleed.engine.Rect.new(-3, 0, 1, 1)
+    for invalid in ["{\"x\":0,\"y\":0,\"width\":0.4,\"height\":5}", "{\"width\":5,\"height\":2}", "{\"x\":\"1\",\"y\":0,\"width\":2,\"height\":5}"] {
+        let params = object(invalid)?
+        assert (try rectangle(params)).is_err()
+    }
+    let ed = photobleed.engine.Editor.new(move photobleed.engine.Document.with_background(32, 16, photobleed.engine.Rgba.white())?)
+    let clip: Option<photobleed.engine.Clip> = .None
+    let shape_params = object("{\"kind\":\"rectangle\",\"rect\":[3,1,6,6],\"fill\":\"#00ff00\"}")?
+    let _ = dispatch(mut ed, mut clip, "shape.create", shape_params)?
+    let _ = dispatch(mut ed, mut clip, "image.crop", crop)?
+    assert ed.doc.width == 21 && ed.doc.height == 10
+    let im = ed.doc.composite()
+    assert im.get(0, 0) == rgba("#00ff00")? && im.get(6, 6) == photobleed.engine.Rgba.white()
+}

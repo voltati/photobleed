@@ -1,0 +1,379 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Filters, pixel adjustments, shapes, scaling and transforms.
+namespace photobleed.engine
+
+/// One layer: black left of x = w/2, white from there on.
+priv fn step_editor(w: i32, h: i32) -> Editor fails { EditError } {
+    let im = Image.filled(w, h, Rgba.black())
+    for y in 0..h { for x in w / 2..w { im.set(x, y, Rgba.white()) } }
+    Editor.new(move Document.from_image("step", move im)?)
+}
+
+priv fn about(a: u8, b: i32, by: i32) -> bool { (a.to_i32() - b).abs() <= by }
+
+test "blurs keep a flat image flat, edges included" {
+    let all = [
+        Filter.GaussianBlur { radius: 0.5 }, Filter.GaussianBlur { radius: 3.0 }, Filter.GaussianBlur { radius: 9.0 },
+        Filter.BoxBlur { radius: 4 }, Filter.Median { radius: 3 }, Filter.Mosaic { cell: 7 },
+        Filter.UnsharpMask { amount: 200.0, radius: 2.0, threshold: 0 }, Filter.Sharpen,
+        Filter.SmartSharpen { amount: 150.0, radius: 1.2, reduce_noise: 10.0 },
+    ]
+    for f in all {
+        let c = Rgba { r: 40, g: 130, b: 220, a: 255 }
+        let ed = Editor.new(move Document.from_image("flat", move Image.filled(33, 21, c))?)
+        ed.filter(f)?
+        let im = ed.doc.composite()
+        for y in 0i32..21 { for x in 0i32..33 { assert im.get(x, y) == c } }
+    }
+}
+
+test "a gaussian blur of a step is symmetric with the right width" {
+    let ed = step_editor(80, 9)?
+    ed.filter(Filter.GaussianBlur { radius: 4.0 })?
+    let im = ed.doc.composite()
+    // The normal distribution at half a pixel and at one sigma.
+    assert about(im.get(40, 4).r, 140, 1)
+    assert about(im.get(39, 4).r, 115, 1)
+    assert about(im.get(44, 4).r, 221, 2)
+    assert im.get(0, 0).r == 0 && im.get(79, 8).r == 255
+    let wide = step_editor(200, 9)?
+    wide.filter(Filter.GaussianBlur { radius: 10.0 })?
+    assert about(wide.doc.composite().get(110, 4).r, 217, 3)
+}
+
+test "a blur spreads past the layer's pixels without darkening them" {
+    let ed = Editor.new(move Document.new(40, 40)?)
+    ed.add_image_layer("dot", move Image.filled(8, 8, Rgba { r: 200, g: 100, b: 50, a: 255 }), 16, 16)?
+    ed.filter(Filter.GaussianBlur { radius: 2.0 })?
+    let p = ed.doc.composite().get(14, 20)
+    assert p.a > 10 && p.a < 120
+    assert about(p.r, 200, 3) && about(p.g, 100, 3)
+    ed.undo()?
+    assert ed.doc.layers[0].bounds() == Rect.new(16, 16, 8, 8)
+}
+
+test "a filter keeps to the selection" {
+    let ed = step_editor(40, 10)?
+    ed.select_rect(Rect.new(0, 0, 40, 5), SelectOp.Replace)?
+    ed.filter(Filter.BoxBlur { radius: 3 })?
+    let im = ed.doc.composite()
+    assert im.get(19, 2).r == 109
+    assert im.get(19, 7).r == 0
+}
+
+test "sharpening overshoots a step by the measured kernel" {
+    let im = Image.filled(20, 5, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    for y in 0i32..5 { for x in 10i32..20 { im.set(x, y, Rgba { r: 150, g: 150, b: 150, a: 255 }) } }
+    let ed = Editor.new(move Document.from_image("s", move im)?)
+    let same = ed.doc.composite()
+    ed.filter(Filter.UnsharpMask { amount: 100.0, radius: 1.0, threshold: 0 })?
+    let out = ed.doc.composite()
+    // The kernel holds (60 + 18 + 2) / 256 past the edge: 50 * 80 / 256 = 15.6 levels.
+    assert out.get(9, 2).r == 84
+    assert out.get(10, 2).r == 166
+    ed.undo()?
+    ed.filter(Filter.UnsharpMask { amount: 100.0, radius: 1.0, threshold: 40 })?
+    assert ed.doc.composite().pixels == same.pixels
+    ed.filter(Filter.SmartSharpen { amount: 100.0, radius: 1.0, reduce_noise: 0.0 })?
+    assert ed.doc.composite().get(9, 2).r == 84
+}
+
+test "noise repeats for a seed and stays in range" {
+    let grey = Image.filled(64, 64, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let a = Editor.new(move Document.from_image("n", move grey.duplicate())?)
+    let b = Editor.new(move Document.from_image("n", move grey)?)
+    let f = Filter.AddNoise { amount: 10.0, gaussian: false, monochrome: true, seed: 5 }
+    a.filter(f)?
+    b.filter(f)?
+    let im = a.doc.composite()
+    assert im.pixels == b.doc.composite().pixels
+    let sum: i64 = 0
+    for y in 0i32..64 { for x in 0i32..64 {
+        let p = im.get(x, y)
+        assert p.r == p.g && p.g == p.b && about(p.r, 128, 26)
+        sum = sum + p.r.to_i64()
+    } }
+    assert (sum / 4096 - 128).abs() <= 1
+    a.filter(Filter.AddNoise { amount: 10.0, gaussian: true, monochrome: false, seed: 6 })?
+}
+
+test "median removes a speck, find edges marks a step, emboss turns flat areas grey" {
+    let im = Image.filled(15, 15, Rgba.white())
+    im.set(7, 7, Rgba.black())
+    let ed = Editor.new(move Document.from_image("m", move im)?)
+    ed.filter(Filter.Median { radius: 1 })?
+    assert ed.doc.composite().get(7, 7) == Rgba.white()
+    let s = step_editor(20, 8)?
+    s.filter(Filter.FindEdges)?
+    assert s.doc.composite().get(9, 3).r == 0
+    assert s.doc.composite().get(3, 3).r == 255
+    s.undo()?
+    s.filter(Filter.Emboss { angle: 0.0, height: 1.0, amount: 100.0 })?
+    assert s.doc.composite().get(2, 2).r == 128
+    assert s.doc.composite().get(9, 2).r == 255
+}
+
+test "mosaic cells hold their mean" {
+    let ed = step_editor(16, 8)?
+    ed.filter(Filter.Mosaic { cell: 16 })?
+    assert about(ed.doc.composite().get(3, 3).r, 128, 0)
+}
+
+test "adjusting pixels respects the selection" {
+    let ed = Editor.new(move Document.with_background(10, 10, Rgba { r: 10, g: 20, b: 30, a: 255 })?)
+    ed.select_rect(Rect.new(0, 0, 5, 10), SelectOp.Replace)?
+    ed.adjust(Adjust.Invert)?
+    let im = ed.doc.composite()
+    assert im.get(2, 2) == Rgba { r: 245, g: 235, b: 225, a: 255 }
+    assert im.get(7, 2) == Rgba { r: 10, g: 20, b: 30, a: 255 }
+    assert ed.history_labels() == ["Rectangular Marquee", "Invert"]
+}
+
+test "shapes cover the right pixels" {
+    let ed = Editor.new(move Document.new(40, 40)?)
+    ed.add_layer("shapes")?
+    let red = Rgba { r: 255, g: 0, b: 0, a: 255 }
+    let fill = ShapeStyle { fill: .Some(red), stroke: .None, stroke_width: 0.0 }
+    ed.shape(Shape.Rect { r: Rect.new(5, 5, 10, 10) }, fill)?
+    assert ed.doc.composite().get(5, 5) == red
+    assert ed.doc.composite().get(15, 15).a == 0
+    ed.undo()?
+    let both = ShapeStyle { fill: .Some(red), stroke: .Some(Rgba.black()), stroke_width: 2.0 }
+    ed.shape(Shape.Rect { r: Rect.new(5, 5, 10, 10) }, both)?
+    assert ed.doc.composite().get(4, 4) == Rgba.black()
+    assert ed.doc.composite().get(5, 5) == Rgba.black()
+    assert ed.doc.composite().get(6, 6) == red
+    assert ed.doc.composite().get(3, 5).a == 0
+    ed.undo()?
+    ed.shape(Shape.Line { x0: 5.0, y0: 20.0, x1: 25.0, y1: 20.0, width: 4.0 }, fill)?
+    assert ed.doc.composite().get(10, 18) == red
+    assert ed.doc.composite().get(10, 22).a == 0
+    ed.undo()?
+    ed.shape(Shape.RoundRect { r: Rect.new(5, 5, 20, 20), radius: 6.0 }, fill)?
+    assert ed.doc.composite().get(5, 5).a == 0
+    assert ed.doc.composite().get(15, 5) == red
+    ed.undo()?
+    ed.shape(Shape.Ellipse { r: Rect.new(5, 5, 20, 20) }, both)?
+    assert ed.doc.composite().get(15, 15) == red
+    assert ed.doc.composite().get(15, 5) == Rgba.black()
+    ed.undo()?
+    ed.shape(Shape.Polygon { points: [Point { x: 0.0, y: 0.0 }, Point { x: 20.0, y: 0.0 }, Point { x: 0.0, y: 20.0 }] }, fill)?
+    assert ed.doc.composite().get(2, 2) == red
+    assert ed.doc.composite().get(19, 19).a == 0
+}
+
+test "every scaling method keeps a flat image flat" {
+    let c = Rgba { r: 90, g: 10, b: 240, a: 255 }
+    let im = Image.filled(50, 40, c)
+    for m in [Resample.Nearest, Resample.Bilinear, Resample.Bicubic, Resample.Lanczos3] {
+        for size in [(25i32, 20i32), (120, 77), (7, 5), (50, 90), (1, 1)] {
+            let (w, h) = size
+            let out = im.resized(w, h, m)?
+            assert out.width == w && out.height == h
+            for y in 0..h { for x in 0..w { assert out.get(x, y) == c } }
+        }
+    }
+}
+
+test "halving averages pairs and doubling repeats" {
+    let im = Image.new(4, 1)
+    for x in 0i32..4 { im.set(x, 0, if x < 1 { Rgba.black() } else { Rgba.white() }) }
+    let small = im.resized(1, 1, Resample.Bilinear)?
+    assert small.get(0, 0).r == 191
+    let big = im.resized(8, 2, Resample.Nearest)?
+    assert big.get(1, 1) == Rgba.black()
+    assert big.get(2, 0) == Rgba.white()
+    // A bicubic enlargement overshoots and is clamped, but keeps the order.
+    let wide = im.resized(16, 1, Resample.Bicubic)?
+    assert wide.get(0, 0).r == 0 && wide.get(15, 0).r == 255
+}
+
+test "resizing the image scales layers, masks and the selection" {
+    let ed = Editor.new(move Document.with_background(40, 20, Rgba.white())?)
+    let id = ed.add_image_layer("dot", move Image.filled(10, 10, Rgba.black()), 20, 4)?
+    ed.add_mask(id)?
+    ed.select_rect(Rect.new(20, 0, 20, 20), SelectOp.Replace)?
+    ed.resize_image(80, 40, Resample.Bicubic)?
+    assert ed.doc.layers[1].bounds() == Rect.new(40, 8, 20, 20)
+    assert ed.doc.composite().get(50, 18) == Rgba.black()
+    if ed.doc.layers[1].mask is .Some(m) { assert m.width == 80 && m.height == 40 } else { assert false }
+    if ed.doc.selection is .Some(m) { assert m.get(60, 20) == 255 && m.get(10, 20) == 0 } else { assert false }
+    ed.undo()?
+    assert ed.doc.width == 40 && ed.doc.layers[1].bounds() == Rect.new(20, 4, 10, 10)
+}
+
+test "crop, canvas size and turning the canvas" {
+    let im = Image.filled(6, 4, Rgba.white())
+    im.set(5, 0, Rgba.black())
+    let ed = Editor.new(move Document.from_image("c", move im)?)
+    ed.rotate_canvas(1)?
+    assert ed.doc.width == 4 && ed.doc.height == 6
+    assert ed.doc.composite().get(3, 5) == Rgba.black()
+    ed.rotate_canvas(3)?
+    assert ed.doc.composite().get(5, 0) == Rgba.black()
+    ed.flip_canvas(true)?
+    assert ed.doc.composite().get(0, 0) == Rgba.black()
+    ed.flip_canvas(true)?
+    ed.resize_canvas(10, 8, 0.5, 0.5)?
+    assert ed.doc.composite().get(7, 2) == Rgba.black()
+    assert ed.doc.composite().get(0, 0).a == 0
+    ed.crop(Rect.new(7, 2, 2, 2))?
+    assert ed.doc.composite().get(0, 0) == Rgba.black()
+    assert ed.doc.layers[0].image.width == 1
+    ed.go_to_history(0)?
+    assert ed.doc.width == 6 && ed.doc.composite().get(5, 0) == Rgba.black()
+    ed.select_rect(Rect.new(4, 0, 2, 3), SelectOp.Replace)?
+    ed.crop_to_selection()?
+    assert ed.doc.width == 2 && ed.doc.height == 3 && ed.doc.selection is .None
+}
+
+test "a layer scales, turns and flips about its middle" {
+    let ed = Editor.new(move Document.new(60, 60)?)
+    let im = Image.filled(20, 10, Rgba.white())
+    im.set(0, 0, Rgba.black())
+    let id = ed.add_image_layer("bar", move im, 20, 25)?
+    ed.flip_layer(id, true)?
+    assert ed.doc.composite().get(39, 25) == Rgba.black()
+    ed.undo()?
+    ed.transform_layer(id, Transform { scale_x: 1.0, scale_y: 1.0, degrees: 90.0, dx: 0.0, dy: 0.0 }, Resample.Bicubic)?
+    assert ed.doc.layers[0].bounds() == Rect.new(25, 20, 10, 20)
+    assert ed.doc.composite().get(34, 20) == Rgba.black()
+    ed.undo()?
+    ed.transform_layer(id, Transform { scale_x: 2.0, scale_y: 2.0, degrees: 0.0, dx: 1.0, dy: -2.0 }, Resample.Nearest)?
+    assert ed.doc.layers[0].bounds() == Rect.new(11, 18, 40, 20)
+    ed.undo()?
+    ed.transform_layer(id, Transform { scale_x: 1.0, scale_y: 1.0, degrees: 45.0, dx: 0.0, dy: 0.0 }, Resample.Bilinear)?
+    let out = ed.doc.composite()
+    assert out.get(30, 30) == Rgba.white()
+    // Clockwise: the right end goes down.
+    assert out.get(35, 35).a == 255
+    assert out.get(35, 24).a == 0
+    let sum: u64 = 0
+    for y in 0i32..60 { for x in 0i32..60 { sum = sum + out.get(x, y).a.to_u64() } }
+    let area = sum.to_f64() / 255.0
+    assert area > 198.0 && area < 202.0
+}
+
+test "bad arguments are refused and leave no step" {
+    let ed = Editor.new(move Document.with_background(8, 8, Rgba.white())?)
+    let id = ed.doc.active
+    assert try { ed.crop(Rect.new(0, 0, 0, 4))?; false } catch { e => e == EditError.BadSize }
+    assert try { ed.resize_image(40000, 10, Resample.Nearest)?; false } catch { e => e == EditError.BadSize }
+    assert try { ed.filter(Filter.Mosaic { cell: 0 })?; false } catch { e => e == EditError.BadArgument }
+    assert try { ed.transform_layer(id, Transform { scale_x: 0.0, scale_y: 1.0, degrees: 0.0, dx: 0.0, dy: 0.0 }, Resample.Nearest)?; false } catch { e => e == EditError.BadArgument }
+    assert try { ed.crop_to_selection()?; false } catch { e => e == EditError.NoSelection }
+    assert !ed.can_undo()
+}
+
+test "extreme numbers neither trap nor allocate past the size limit" {
+    let big: f32 = 340000000000000000000000000000000000000.0
+    let odd = [0.0f32 / 0.0, 1.0f32 / 0.0, -1.0f32 / 0.0, big, -big, 0.0]
+    let lo: i32 = -2147483648
+    let hi: i32 = 2147483647
+    let ed = Editor.new(move Document.with_background(24, 16, Rgba.white())?)
+    let id = ed.doc.active
+    for v in odd {
+        let tone = LevelsChannel { in_black: v, in_white: v, gamma: v, out_black: v, out_white: v }
+        let c = Rgb { r: v, g: v, b: v }
+        let ink = InkShift { cyan: v, magenta: v, yellow: v, black: v }
+        let all: Vec<Adjust> = [
+            Adjust.BrightnessContrast { brightness: v, contrast: v, legacy: false }, Adjust.BrightnessContrast { brightness: v, contrast: v, legacy: true },
+            Adjust.Levels { master: tone, red: tone, green: tone, blue: tone },
+            Adjust.Curves { master: [CurvePoint { input: v, output: v }, CurvePoint { input: 0.5, output: v }], red: [], green: [], blue: [], pencil: false },
+            Adjust.Exposure { exposure: v, offset: v, gamma: v }, Adjust.Vibrance { vibrance: v, saturation: v },
+            Adjust.HueSaturation { hue: v, saturation: v, lightness: v, colorize: false, ranges: [] },
+            Adjust.HueSaturation { hue: v, saturation: v, lightness: v, colorize: true, ranges: [] },
+            Adjust.ColorBalance { shadows: c, midtones: c, highlights: c, preserve_luminosity: true },
+            Adjust.BlackWhite { weights: [v, v], tint: .Some(c) }, Adjust.PhotoFilter { color: c, density: v, preserve_luminosity: true },
+            Adjust.ChannelMixer { matrix: [MixRow { red: v, green: v, blue: v, constant: v }], monochrome: true },
+            Adjust.ColorLookup { name: "x", lut: [v], size: 4000000000, tetrahedral: false, dither: true },
+            Adjust.Posterize { levels: 0 }, Adjust.Posterize { levels: 4294967295 }, Adjust.Threshold { level: v },
+            Adjust.GradientMap { stops: [GradientStop { position: v, color: c }], reverse: true, dither: true }, Adjust.GradientMap { stops: [], reverse: false, dither: false },
+            Adjust.SelectiveColor { relative: false, adjustments: [ink] },
+        ]
+        for a in all { ed.adjust(a)? }
+        for f in [Filter.GaussianBlur { radius: v }, Filter.HighPass { radius: v }, Filter.UnsharpMask { amount: v, radius: v, threshold: hi }, Filter.SmartSharpen { amount: v, radius: v, reduce_noise: v }, Filter.Emboss { angle: v, height: v, amount: v }, Filter.AddNoise { amount: v, gaussian: true, monochrome: true, seed: 1 }] { ed.filter(f) ?? () }
+        ed.stroke(Brush { size: v, hardness: v, opacity: v, flow: v, spacing: v, ..Brush.default() }, [StrokePoint { x: v, y: v, pressure: v }, StrokePoint { x: 5.0, y: v, pressure: v }])?
+        ed.gradient(Gradient { kind: GradientKind.Angle, x0: v, y0: v, x1: 1.0, y1: 1.0, from: Rgba.black(), to: Rgba.white(), opacity: v, mode: BlendMode.Normal }) ?? ()
+        ed.set_opacity(id, v) ?? ()
+        ed.set_fill(id, v) ?? ()
+        ed.feather_selection(v) ?? ()
+        ed.transform_layer(id, Transform { scale_x: v, scale_y: v, degrees: v, dx: v, dy: v }, Resample.Bicubic) ?? ()
+        ed.resize_canvas(24, 16, v, v)?
+        ed.shape(Shape.Line { x0: v, y0: v, x1: 1.0, y1: v, width: v }, ShapeStyle { fill: .Some(Rgba.black()), stroke: .Some(Rgba.black()), stroke_width: 1.0 }) ?? ()
+        ed.select_polygon([Point { x: v, y: v }, Point { x: 1.0, y: v }, Point { x: v, y: 1.0 }], SelectOp.Replace) ?? ()
+        ed.deselect()?
+    }
+    for r in [Rect.new(lo, lo, hi, hi), Rect.new(hi, hi, hi, hi), Rect.new(hi, lo, 5, 5), Rect.new(0, 0, lo, hi), Rect.new(-5, -5, hi, hi)] {
+        ed.select_rect(r, SelectOp.Replace)?
+        ed.select_ellipse(r, SelectOp.Add)?
+        ed.deselect()?
+        ed.crop(r) ?? ()
+        ed.shape(Shape.Ellipse { r: r }, ShapeStyle { fill: .Some(Rgba.black()), stroke: .Some(Rgba.white()), stroke_width: 2.0 }) ?? ()
+        assert ed.doc.composite_rect(r).pixels.len() == 0 || valid_size(r.w, r.h)
+    }
+    for n in [lo, hi] {
+        ed.move_layer(id, n, n)?
+        ed.move_layer(id, n, n)?
+        ed.select_all()?
+        ed.move_selection_pixels(n, n) ?? ()
+        ed.grow_selection(n) ?? ()
+        ed.shrink_selection(n) ?? ()
+        ed.select_wand(n, n, n, true, SelectOp.Replace) ?? ()
+        ed.select_wand(0, 0, n, false, SelectOp.Add)?
+        ed.resize_canvas(n, n, 0.5, 0.5) ?? ()
+        ed.resize_image(n, 1, Resample.Lanczos3) ?? ()
+        ed.rotate_canvas(n)?
+        for f in [Filter.BoxBlur { radius: n }, Filter.Median { radius: n }, Filter.Mosaic { cell: n }] { ed.filter(f) ?? () }
+        let far = ed.add_image_layer("far", move Image.filled(3, 3, Rgba.black()), n, n)?
+        ed.flip_layer(far, true) ?? ()
+        ed.deselect()?
+        ed.flip_layer(far, true)?
+        ed.fill(Rgba.black(), 1.0, BlendMode.Normal) ?? ()
+        ed.flip_canvas(true)?
+    }
+    ed.go_to_history(0)?
+}
+
+test "filtering in bands equals filtering at once" {
+    let im = Image.filled(12, 1300, Rgba.white())
+    for y in 0i32..1300 { for x in 0i32..12 { im.set(x, y, Rgba { r: ((x * 37 + y * 53) % 256).to_u8(), g: (y % 256).to_u8(), b: 9, a: 255 }) } }
+    for f in [Filter.GaussianBlur { radius: 6.0 }, Filter.UnsharpMask { amount: 100.0, radius: 70.0, threshold: 0 }, Filter.Median { radius: 4 }, Filter.Mosaic { cell: 50 }] {
+        let all = Rect.new(0, 0, 12, 1300)
+        let buf = read_pixels(im, all)
+        run_filter(f, mut buf, all)
+        let ed = Editor.new(move Document.from_image("b", move im.duplicate())?)
+        ed.filter(f)?
+        let out = ed.doc.composite()
+        for y in 0i32..1300 {
+            let want = buf[y.to_u64() * 12 + 5].clamped().to_rgba()
+            assert about(out.get(5, y).r, want.r.to_i32(), 1) && about(out.get(5, y).g, want.g.to_i32(), 1)
+        }
+    }
+}
+
+test "strong reductions need no large row store" {
+    let im = Image.filled(3, 3000, Rgba { r: 70, g: 80, b: 90, a: 255 })
+    for m in [Resample.Bilinear, Resample.Bicubic, Resample.Lanczos3] { assert im.resized(3, 1, m)?.get(1, 0) == Rgba { r: 70, g: 80, b: 90, a: 255 } }
+}
+
+test "groups nest only so deep, and foreign masks are fitted" {
+    let ed = Editor.new(move Document.with_background(4, 4, Rgba.white())?)
+    let outer = ed.add_group("0")?
+    let refused = false
+    for _ in 0i32..80 {
+        let g = ed.add_group("g")?
+        // A new group sits beside the active one; put it inside.
+        try { ed.set_parent(outer, g)? } catch { EditError.BadArgument => { refused = true }, e => fail e }
+        if refused { break }
+        outer = g
+    }
+    assert refused
+    let _ = ed.doc.composite()
+    let d = Document.with_background(4, 4, Rgba.white())?
+    d.selection = .Some(Mask.filled(2, 9, 255))
+    let other = Editor.new(move d)
+    other.select_rect(Rect.new(0, 0, 1, 1), SelectOp.Add)?
+    other.fill(Rgba.black(), 1.0, BlendMode.Normal)?
+}

@@ -1,0 +1,184 @@
+namespace photobleed
+
+// Only a composited rectangle changes during a live stroke. Keep the rest on
+// the Cairo image so zooming, panning and hovering need no engine re-render.
+struct Preview {
+    image: u64 = 0, width: i32 = 0, height: i32 = 0,
+    edges: Vec<engine.Rect> = []
+}
+
+fn Preview.close(mut p: Preview) needs { Cairo } {
+    if p.image != 0 { Cairo.destroy_image(p.image) }
+    p.image = 0
+}
+
+fn Preview.update(mut p: Preview, doc: engine.Document, area: Option<engine.Rect>) needs { Graphics } {
+    let full = area.is_none() || p.image == 0 || p.width != doc.width || p.height != doc.height
+    if p.image == 0 || p.width != doc.width || p.height != doc.height {
+        p.close()
+        p.width = doc.width
+        p.height = doc.height
+        p.image = Cairo.image(0,p.width,p.height)
+    }
+    let r = if full { doc.rect() } else { (area ?? doc.rect()).intersect(doc.rect()) }
+    if !r.is_empty() { upload(p.image,doc.composite_rect(r),r.x,r.y) }
+    if full {
+        p.edges.clear()
+        if doc.selection is .Some(m) {
+            boundary(mut p.edges,m,false)
+            boundary(mut p.edges,m,true)
+        }
+    }
+}
+
+// Store contiguous runs of boundary pixels. Cap the detail for very noisy masks.
+fn boundary(mut lines: Vec<engine.Rect>, m: engine.Mask, vertical: bool) {
+    let w = if vertical { m.height } else { m.width }
+    let h = if vertical { m.width } else { m.height }
+    for y in 0..=h {
+        let start = -1i32
+        for x in 0..=w {
+            let a = if vertical { m.get(y,x) } else { m.get(x,y) }
+            let b = if vertical { m.get(y-1,x) } else { m.get(x,y-1) }
+            if (a >= 128) != (b >= 128) {
+                if start < 0 { start = x }
+            } else if start >= 0 {
+                if lines.len() >= 50000 { return }
+                lines.push(if vertical { engine.Rect.new(y,start,0,x-start) } else { engine.Rect.new(start,y,x-start,0) })
+                start = -1
+            }
+        }
+    }
+}
+
+fn outline(v: Canvas) needs { Graphics } {
+    Draw.save(v.c)
+    Draw.line_width(v.c,1.8)
+    v.ink(0x151515)
+    Draw.preserve(v.c)
+    Draw.line_width(v.c,1.25)
+    Draw.dash(v.c,[4.0,4.0],2,0.0)
+    v.ink(0xffffff)
+    Draw.stroke(v.c)
+    Draw.restore(v.c)
+}
+
+fn overlay(v: Canvas, u: Ui, p: Preview) needs { Graphics } {
+    let t = u.view
+    if !p.edges.is_empty() {
+        for edge in p.edges {
+            Draw.start(v.c,t.screen_x(edge.x.to_f32()),t.screen_y(edge.y.to_f32()))
+            Draw.line(v.c,t.screen_x((edge.x+edge.w).to_f32()),t.screen_y((edge.y+edge.h).to_f32()))
+        }
+        outline(v)
+    }
+    if u.menu >= 0 || u.space { return }
+    if u.tool is .Brush | .Eraser && u.over(t.bounds()) {
+        Draw.arc(v.c,u.x.to_f64(),u.y.to_f64(),std.num.max(1.0,u.size.to_f64()*t.zoom/2.0),0.0,6.284)
+        outline(v)
+    }
+    if !(u.drag is .Paint) { return }
+    let x = t.screen_x(u.start.x)
+    let y = t.screen_y(u.start.y)
+    let to = u.endpoint()
+    let a = t.screen_x(to.x)
+    let b = t.screen_y(to.y)
+    match u.tool {
+        .Box | .Marquee | .Crop => Draw.rectangle(v.c,x,y,a-x,b-y)
+        .Ellipse | .Oval => {
+            Draw.save(v.c)
+            Draw.shift(v.c,(a+x)/2.0,(b+y)/2.0)
+            Draw.scale(v.c,std.num.max(0.5,(a-x).abs()/2.0),std.num.max(0.5,(b-y).abs()/2.0))
+            Draw.arc(v.c,0.0,0.0,1.0,0.0,6.284)
+            Draw.restore(v.c)
+        }
+        .Line | .Move | .Gradient => {
+            Draw.start(v.c,x,y)
+            Draw.line(v.c,a,b)
+        }
+        .Lasso => {
+            Draw.start(v.c,x,y)
+            for pt in u.trail { Draw.line(v.c,t.screen_x(pt.x),t.screen_y(pt.y)) }
+            Draw.line(v.c,x,y)
+        }
+        _ => return
+    }
+    outline(v)
+}
+
+fn Ui.endpoint(u: Ui) -> engine.Point {
+    let end = u.view.point(u.x,u.y)
+    if !u.shift { return end }
+    let dx = end.x-u.start.x
+    let dy = end.y-u.start.y
+    if u.tool is .Line | .Gradient | .Move {
+        if dx.abs() >= dy.abs() { end.y = u.start.y } else { end.x = u.start.x }
+    } else if u.tool is .Box | .Ellipse | .Marquee | .Oval {
+        let size = std.num.max(dx.abs(),dy.abs())
+        end.x = u.start.x + if dx < 0.0 { -size } else { size }
+        end.y = u.start.y + if dy < 0.0 { -size } else { size }
+    }
+    end
+}
+
+fn work_area(v: Canvas, mut u: Ui, doc: engine.Document, p: Preview) needs { Graphics } {
+    let t = u.view
+    let r = t.bounds()
+    let _ = u.hit(r,.Paint,"")
+    v.box(LEFT,76,r.w,30,INSET)
+    v.box(LEFT,76,std.num.min(r.w,300),30,PANEL)
+    v.box(LEFT,76,std.num.min(r.w,300),2,BLUE)
+    v.caption(filename(u,doc),LEFT+14,84,207,TEXT,true)
+    v.text("RGB / 8",LEFT+235,84,61,MUTED)
+    v.trim(r.x,r.y,r.w,r.h)
+    let w = p.width.to_f64()*t.zoom
+    let h = p.height.to_f64()*t.zoom
+    let x = t.x.floor().to_i32()
+    let y = t.y.floor().to_i32()
+    let ww = w.ceil().to_i32()
+    let hh = h.ceil().to_i32()
+    v.box(x-2,y-2,ww+4,hh+5,0x101113)
+    let part = r.intersect(engine.Rect.new(x,y,ww,hh))
+    if !part.is_empty() {
+        let off_x = (part.x-x)%20
+        let off_y = (part.y-y)%20
+        v.trim(part.x,part.y,part.w,part.h)
+        v.checker(part.x-off_x,part.y-off_y,part.w+off_x,part.h+off_y,10)
+        Draw.shift(v.c,t.x,t.y)
+        Draw.scale(v.c,t.zoom,t.zoom)
+        Cairo.source(v.c,p.image,0.0,0.0)
+        Draw.filter(Draw.source(v.c),if t.zoom >= 1.0 { 3 } else { 1 })
+        Draw.extend(Draw.source(v.c),3)
+        Cairo.paint(v.c)
+        Draw.restore(v.c)
+    }
+    overlay(v,u,p)
+    Draw.restore(v.c)
+}
+
+fn frame(w: Window, mut u: Ui, doc: engine.Document, p: Preview, labels: [str], position: u64) needs { Graphics } {
+    let width = Gtk.width(w.area)
+    let height = Gtk.height(w.area)
+    if width < 780 || height < 560 { return }
+    let s = Gtk.get(w.area,c"frame")
+    if s == 0 || width != u.view.w || height != u.view.h {
+        if s != 0 { Cairo.destroy_image(s) }
+        s = Cairo.image(0,width,height)
+        Gtk.set(w.area,c"frame",s)
+        u.view.w = width
+        u.view.h = height
+        if u.view.fitted { u.view.center(doc.width,doc.height,true) }
+    }
+    let v = Canvas.new(s)
+    defer v.close()
+    u.hits.clear()
+    v.box(0,0,width,height,BASE)
+    work_area(v,mut u,doc,p)
+    rail(v,mut u)
+    options(v,mut u)
+    colors(v,mut u)
+    layers(v,mut u,doc,labels,position)
+    bar(v,mut u)
+    footer(v,u,doc)
+    Gtk.draw(w.area)
+}

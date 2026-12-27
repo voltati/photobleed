@@ -1,0 +1,197 @@
+namespace photobleed
+
+test "Zoom keeps the image point under the pointer fixed" {
+    let v = View {}
+    v.center(2400,2200,true)
+    let before = v.point(411,257)
+    v.magnify(411.0,257.0,1.3)
+    assert v.point(411,257) == before
+    let r = drag_rect(v.point(411,257),v.point(200,121))
+    assert r.w > 1 && r.h > 1
+}
+
+test "The foreground picker round trips colors across hue boundaries" {
+    let u = Ui.new()
+    for c in [0x1183ffu32,0xfc0464,0xace974,0x000000,0xffffff] {
+        u.set_color(color(c))
+        assert rgb(tone(spectrum(u.hue),u.sat,u.value)) == c
+    }
+    assert hex(color(0x0000ff)) == "#0000FF"
+}
+
+test "Pango text and SVG-style paths render into Cairo RGBA" {
+    provide { Graphics } {
+        let im = typeset("Photobleed", "Sans", 25, color(0xcc6600))?
+        assert im.width > 70 && im.height > 20
+        assert !im.content_bounds().is_empty()
+        let s = Cairo.image(0, 1200, 800)
+        defer Cairo.destroy_image(s)
+        let v = Canvas.new(s)
+        defer v.close()
+        let u = Ui.new()
+        rail(v,mut u)
+        options(v,mut u)
+        colors(v,mut u)
+        let d = engine.Document.with_background(24,16,engine.Rgba.white())?
+        layers(v,mut u,d,[],0)
+        u.x = 24
+        u.y = 90
+        assert u.target() == .Tool(.Move)
+        u.x = 980
+        u.y = 380
+        assert u.target() == .Layer(d.active)
+    }
+}
+
+test "Controller routes pixel tools, selections, transforms and history to one editor" {
+    provide { std.sys.Host, Graphics, Dialog, formats.Codec } {
+        let w = Window { parent: 0, area: 0, queue: 0 }
+        let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move fresh(60,40)?) }
+        s.ui.x = 10
+        s.ui.y = 10
+        s.ui.size = 6
+        s.act(.Paint,1)?
+        s.ui.x = 28
+        motion(mut s.editor,mut s.ui,18,0)
+        finish_drag(mut s.editor,mut s.ui)?
+        assert s.editor.history_position() == 1
+        assert s.editor.doc.composite().get(18,10) == s.ui.foreground
+        s.key(122,true)?
+        assert s.editor.doc.composite().get(18,10) == engine.Rgba.white()
+        s.command("Redo")?
+        s.key(109,false)?
+        s.act(.Paint,1)?
+        s.ui.x = 6
+        s.ui.y = 7
+        finish_drag(mut s.editor,mut s.ui)?
+        s.command("Crop to selection")?
+        assert s.editor.doc.width == 23 && s.editor.doc.height == 4
+        s.command("Rotate right")?
+        assert s.editor.doc.width == 4 && s.editor.doc.height == 23
+        s.act(.History(1),1)?
+        assert s.editor.doc.width == 60 && s.editor.doc.selection.is_none()
+        s.command("Invert")?
+        assert rgb(s.editor.doc.composite().get(18,10)) == 0xd38a0d
+        s.command("Sharpen")?
+        s.command("Find edges")?
+        s.command("Flip layer horizontally")?
+        s.command("Flip vertically")?
+        assert s.editor.history_position() >= 4
+    }
+}
+
+test "Layer mask editing, cancellation and visibility keep separate targets" {
+    provide { std.sys.Host, Graphics, Dialog, formats.Codec } {
+        let w = Window { parent: 0, area: 0, queue: 0 }
+        let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move fresh(30,30)?) }
+        s.command("Fill foreground")?
+        s.command("Add mask")?
+        assert s.ui.target_mask
+        let blue = s.ui.foreground
+        s.command("Reset colors")?
+        s.ui.x = 15
+        s.ui.y = 15
+        s.act(.Paint,1)?
+        s.command("Cancel")?
+        assert s.editor.doc.composite().get(15,15) == blue
+        s.act(.Paint,1)?
+        finish_drag(mut s.editor,mut s.ui)?
+        assert s.editor.doc.composite().get(15,15) == engine.Rgba.white()
+        s.command("Toggle mask")?
+        assert s.editor.doc.composite().get(15,15) == blue
+        let id = s.editor.doc.active
+        s.act(.Eye(id),1)?
+        assert s.editor.doc.composite().get(15,15) == engine.Rgba.white()
+        s.command("Undo")?
+        assert s.editor.doc.composite().get(15,15) == blue
+    }
+}
+
+test "Raise and lower cross whole sibling groups including nested content" {
+    provide { std.sys.Host, Graphics, Dialog, formats.Codec } {
+        let w = Window { parent: 0, area: 0, queue: 0 }
+        let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move fresh(10,10)?) }
+        let a = s.editor.doc.active
+        let outer = s.editor.add_group("Outer")?
+        let inner = s.editor.add_group("Inner")?
+        let child = s.editor.add_layer("Child")?
+        s.editor.set_parent(child,inner)?
+        s.editor.set_parent(inner,outer)?
+        s.act(.Layer(a),1)?
+        let initial = s.editor.history_position()
+        s.command("Raise layer")?
+        assert s.editor.doc.index_of(a) == .Some(4) && s.editor.doc.index_of(outer) == .Some(3)
+        assert s.editor.doc.index_of(inner) == .Some(2) && s.editor.doc.index_of(child) == .Some(1)
+        s.command("Raise layer")?
+        assert s.editor.history_position() == initial+1
+        s.command("Lower layer")?
+        assert s.editor.doc.index_of(a) == .Some(1) && s.editor.doc.index_of(outer) == .Some(4)
+        s.act(.Layer(outer),1)?
+        s.command("Lower layer")?
+        assert s.editor.doc.index_of(child) == .Some(1) && s.editor.doc.index_of(a) == .Some(4)
+        s.command("Raise layer")?
+        assert s.editor.doc.index_of(a) == .Some(1) && s.editor.doc.index_of(outer) == .Some(4)
+        s.command("Undo")?
+        assert s.editor.doc.index_of(child) == .Some(1) && s.editor.doc.index_of(outer) == .Some(3)
+        s.act(.Layer(child),1)?
+        s.command("Raise layer")?
+        s.command("Lower layer")?
+        assert s.editor.doc.index_of(child) == .Some(1) && s.editor.doc.layers[1].parent == inner
+    }
+}
+
+test "A mask target blocks destructive pixel edits and only the initiating button ends a drag" {
+    provide { std.sys.Host, Graphics, Dialog, formats.Codec } {
+        let w = Window { parent: 0, area: 0, queue: 0 }
+        let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move fresh(20,20)?) }
+        s.command("Fill foreground")?
+        let blue = s.ui.foreground
+        s.command("Add mask")?
+        s.command("Reset colors")?
+        let before = s.editor.history_position()
+        for cmd in ["Clear","Cut","Fill foreground","Fill background","Invert","Sharpen","Transform…"] {
+            s.command(cmd)?
+            assert s.ui.status.contains("Paint pixels")
+        }
+        s.ui.x = 8
+        s.ui.y = 8
+        for t in [Tool.Bucket,.Gradient,.Box,.Move] {
+            s.ui.tool = t
+            s.act(.Paint,1)?
+            assert s.ui.drag is .None && s.ui.status.contains("Paint pixels")
+        }
+        assert s.editor.history_position() == before && s.editor.doc.composite().get(8,8) == blue
+        s.ui.tool = .Brush
+        s.act(.Paint,1)?
+        s.release(3)?
+        assert s.ui.drag is .Paint
+        s.release(1)?
+        assert s.ui.drag is .None && s.editor.doc.composite().get(8,8) == engine.Rgba.white()
+        s.command("Paint pixels")?
+        s.command("Toggle mask")?
+        s.command("Fill foreground")?
+        assert s.editor.doc.composite().get(8,8) == engine.Rgba.black()
+    }
+}
+
+test "Clicking the Background lock converts it to a movable layer in one undo step" {
+    provide { std.sys.Host, Graphics, Dialog, formats.Codec } {
+        let w = Window { parent: 0, area: 0, queue: 0 }
+        let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move fresh(10,10)?) }
+        let id = s.editor.doc.layers[0].id
+        assert s.editor.doc.is_background(id)
+        s.act(.Layer(id),1)?
+        s.ui.background = color(0x285955)
+        s.command("Clear")?
+        assert s.editor.doc.composite().get(0,0) == s.ui.background
+        s.command("Undo")?
+        assert s.editor.doc.composite().get(0,0) == engine.Rgba.white()
+        s.act(.Lock(id),1)?
+        assert !s.editor.doc.is_background(id) && s.editor.doc.layers[0].name == "Layer 0"
+        s.command("Undo")?
+        assert s.editor.doc.is_background(id)
+        s.command("Redo")?
+        s.editor.move_layer(id,3,2)?
+        assert s.editor.doc.layers[0].x == 3
+    }
+}

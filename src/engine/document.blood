@@ -1,0 +1,123 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/doc/src/lib.rs.
+// The document: layers bottom to top, the active layer and the selection. No history here (editor.blood).
+namespace photobleed.engine
+
+@derive(std.Json)
+pub enum LayerKind {
+    Pixel,
+    /// Its children are the layers whose `parent` is its id; it sits after them in the list.
+    Group,
+    /// Changes everything below it, or the layer it is clipped to. Its `image` stays empty.
+    Adjustment { adjust: Adjust },
+}
+
+pub struct Layer {
+    pub id: u64,
+    pub name: str,
+    pub kind: LayerKind,
+    /// 0 at the top level
+    pub parent: u64 = 0,
+    /// Document position of the image's top left pixel; may be negative.
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub image: Image,
+    /// Document sized; 255 shows the layer.
+    pub mask: Option<Mask> = .None,
+    pub mask_enabled: bool = true,
+    pub visible: bool = true,
+    pub locked: bool = false,
+    /// Combined position and transparency locks. See Document.is_background.
+    pub background: bool = false,
+    pub clipped: bool = false,
+    /// 0 to 1
+    pub opacity: f32 = 1.0,
+    pub fill: f32 = 1.0,
+    pub blend: BlendMode = BlendMode.Normal,
+}
+
+pub struct Document {
+    pub name: str,
+    pub width: i32,
+    pub height: i32,
+    pub dpi: f32,
+    /// Bottom to top.
+    pub layers: Vec<Layer>,
+    /// Id of the active layer, 0 without one.
+    pub active: u64,
+    /// Document sized; `.None` means everything is editable.
+    pub selection: Option<Mask>,
+    pub next_id: u64,
+}
+
+pub fn Layer.pixel(name: str, move image: Image, x: i32, y: i32) -> Layer {
+    Layer { id: 0, name: name.clone(), kind: LayerKind.Pixel, x: x, y: y, image: move image }
+}
+
+pub fn Layer.group(name: str) -> Layer {
+    Layer { id: 0, name: name.clone(), kind: LayerKind.Group, image: Image.new(0, 0), blend: BlendMode.PassThrough }
+}
+
+pub fn Layer.adjustment(name: str, move adjust: Adjust) -> Layer {
+    Layer { id: 0, name: name.clone(), kind: LayerKind.Adjustment(move adjust), image: Image.new(0, 0) }
+}
+
+pub fn Layer.is_group(l: Layer) -> bool { l.kind is .Group }
+pub fn Layer.is_pixel(l: Layer) -> bool { l.kind is .Pixel }
+
+/// Document rectangle of the layer's image.
+pub fn Layer.bounds(l: Layer) -> Rect { Rect.new(l.x, l.y, l.image.width, l.image.height) }
+
+pub fn Document.new(w: i32, h: i32) -> Document fails { EditError } {
+    if !valid_size(w, h) { fail EditError.BadSize }
+    Document { name: "Untitled", width: w, height: h, dpi: 72.0, layers: [], active: 0, selection: .None, next_id: 1 }
+}
+
+/// One `Background` layer filled with `c`.
+pub fn Document.with_background(w: i32, h: i32, c: Rgba) -> Document fails { EditError } {
+    let d = Document.new(w, h)?
+    d.push_layer(move Layer.pixel("Background", move Image.filled(w, h, c), 0, 0))
+    d
+}
+
+pub fn Document.from_image(name: str, move im: Image) -> Document fails { EditError } {
+    let d = Document.new(im.width, im.height)?
+    d.name = name.clone()
+    d.push_layer(move Layer.pixel("Background", move im, 0, 0))
+    d
+}
+
+/// Adds the layer on top, gives it a fresh id and makes it active.
+pub fn Document.push_layer(mut d: Document, move l: Layer) -> u64 {
+    let id = d.next_id
+    d.next_id = id + 1
+    l.id = id
+    d.layers.push(move l)
+    d.active = id
+    id
+}
+
+pub fn Document.add_image(mut d: Document, name: str, move im: Image, x: i32, y: i32) -> u64 {
+    d.push_layer(move Layer.pixel(name, move im, x, y))
+}
+
+pub fn Document.index_of(d: Document, id: u64) -> Option<u64> {
+    for i in 0..d.layers.len() {
+        if d.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Document.rect(d: Document) -> Rect { Rect.new(0, 0, d.width, d.height) }
+
+/// True when `id` is `ancestor` or lies inside it. Broken parent chains end the walk.
+pub fn Document.is_inside(d: Document, id: u64, ancestor: u64) -> bool {
+    let at = id
+    for _ in 0..d.layers.len() + 1 {
+        if at == ancestor { return true }
+        if at == 0 { return false }
+        if d.index_of(at) is .Some(i) { at = d.layers[i].parent } else { return false }
+    }
+    false
+}

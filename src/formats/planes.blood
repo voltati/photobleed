@@ -1,0 +1,117 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.formats
+
+// PackBits resets at each scanline. A PSD records the compressed byte counts
+// before the payload, separately for each channel in the layer section.
+fn unpack(row: [u8], mut dst: [u8]) fails { Error } {
+    let i = 0u64
+    let j = 0u64
+    while i < row.len() {
+        let control = row[i].to_u64()
+        i += 1
+        if control == 128 { continue }
+        let count = if control < 128 { control + 1 } else { 257 - control }
+        if count > dst.len() - j { fail .Corrupt }
+        if control < 128 {
+            if count > row.len() - i { fail .Corrupt }
+            for k in 0..count { dst[j + k] = row[i + k] }
+            i += count
+        } else {
+            if i == row.len() { fail .Corrupt }
+            for k in 0..count { dst[j + k] = row[i] }
+            i += 1
+        }
+        j += count
+    }
+    if j != dst.len() { fail .Corrupt }
+}
+
+fn pack(row: [u8], mut out: Vec<u8>) {
+    let i = 0u64
+    while i < row.len() {
+        let start = i
+        while i < row.len() && i - start < 128 {
+            if i + 2 < row.len() && row[i] == row[i + 1] && row[i] == row[i + 2] { break }
+            i += 1
+        }
+        if i > start {
+            out.push((i - start - 1).to_u8())
+            out.push_bytes(row[start..i])
+        } else {
+            while i < row.len() && i - start < 128 && row[i] == row[start] { i += 1 }
+            out.push((257 - (i - start)).to_u8())
+            out.push(row[start])
+        }
+    }
+}
+
+fn write_planes(mut out: Vec<u8>, pixels: [u8], w: i32, h: i32, first: u64, count: u64, mask: bool, white: bool) fails { Error } {
+    out.push_u16_be(1)
+    let table = out.len()
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let stride = if mask { 1u64 } else { 4u64 }
+    if pixels.len() != width * height * stride { fail .Corrupt }
+    for _ in 0..count * height { out.push_u16_be(0) }
+    let row = Vec.filled(width, 0u8)
+    for channel in 0..count {
+        for y in 0..height {
+            for x in 0..width {
+                let base = (y * width + x) * stride
+                let v = pixels[base + first + channel]
+                row[x] = if white && channel < 3 { matte(v, pixels[base + 3]) } else { v }
+            }
+            let start = out.len()
+            pack(row, mut out)
+            if out.len() > BYTE_LIMIT || out.len() - start > 65535 { fail .Size }
+            out.put_u16_be(table + (channel * height + y) * 2, (out.len() - start).to_u16())
+        }
+    }
+}
+
+fn read_planes(data: [u8], mut pixels: Vec<u8>, w: i32, h: i32, first: u64, count: u64, mask: bool) fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let codec = r.u16_be() ?? fail .Corrupt
+    if codec > 3 { fail .Unsupported("unknown PSD compression") }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let stride = if mask { 1u64 } else { 4u64 }
+    if pixels.len() != width * height * stride { fail .Corrupt }
+    if first >= stride || count > stride - first { fail .Corrupt }
+    if codec == 2 || codec == 3 {
+        // A layer channel holds one zlib stream. In the merged image the
+        // stream spans every plane. Prediction restarts for each scanline.
+        let expected = width * height * count
+        let src = std.compress.deflate.inflate_into_exact(data[2..], expected, std.compress.deflate.DEFAULT_MAX_BLOCKS) ?? fail .Corrupt
+        for channel in 0..count {
+            for y in 0..height {
+                let base = (channel * height + y) * width
+                let prev = 0u8
+                for x in 0..width {
+                    let delta = src[base + x]
+                    let value = if codec == 3 { (prev.to_u32() + delta.to_u32()).to_u8() } else { delta }
+                    pixels[(y * width + x) * stride + first + channel] = value
+                    prev = value
+                }
+            }
+        }
+        return
+    }
+    let table = r.take(if codec == 1 { 2 * height * count } else { 0 }) ?? fail .Corrupt
+    let row = Vec.filled(width, 0u8)
+    for channel in 0..count {
+        for y in 0..height {
+            if codec == 1 {
+                let n = be16(table, 2 * (channel * height + y))
+                let src = r.take(n) ?? fail .Corrupt
+                unpack(src, mut row.view_of_mut())?
+                for x in 0..width { pixels[(y * width + x) * stride + first + channel] = row[x] }
+            } else {
+                let src = r.take(width) ?? fail .Corrupt
+                for x in 0..width { pixels[(y * width + x) * stride + first + channel] = src[x] }
+            }
+        }
+    }
+    if r.remaining() != 0 { fail .Corrupt }
+}

@@ -1,0 +1,122 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft 0766dece, crates/automation/src/rpc.rs and docs/control-protocol.md.
+namespace photobleed.cli
+
+const SERVE_REQUEST_LIMIT: u64 = 1048576
+const SERVE_REPLY_LIMIT: u64 = 8388608
+
+priv fn serve_failure(id: str, reason: str) -> str {
+    "{\"id\":$id,\"ok\":false,\"error\":${std.json.encode(reason)}}"
+}
+
+priv fn serve_step(mut s: ServeSession, roots: ServeRoots, step: std.json.Value) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    if !step.is_object() { fail .Invalid("Expected a batch step object.") }
+    if has(step, "command") { return serve_execute(mut s, step)? }
+    check_keys("batch step", step, "method params")?
+    serve_method(mut s, roots, string(step, "method", "")?, serve_params(step)?)?
+}
+
+priv fn serve_batch(mut s: ServeSession, roots: ServeRoots, p: std.json.Value, budget: u64) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    check_keys("batch", p, "steps stopOnError")?
+    let stop = boolean(p, "stopOnError", true)?
+    let steps = p.get_view("steps") ?? fail .Invalid("batch needs steps.")
+    if !steps.is_array() || steps.len() > 256 { fail .Invalid("Expected an array of at most 256 steps.") }
+    let completed = 0u64
+    let failed = 0u64
+    let results: str = "["
+    for i in 0..steps.len() {
+        let step = steps.at_view(i) ?? fail .Invalid("Invalid step.")
+        let ok = true
+        let result = try {
+            let item = serve_step(mut s, roots, step)?
+            "{\"ok\":true,\"result\":$item}"
+        } catch {
+            Problem.Invalid(reason) | Problem.Usage(reason) => {
+                ok = false
+                "{\"ok\":false,\"error\":${std.json.encode(reason)}}"
+            }
+        }
+        if i > 0 { results.push(",") }
+        if results.len() + result.len() + 256 > budget {
+            failed += 1
+            results.push("{\"ok\":false,\"error\":\"Batch reply limit exceeded. Use smaller renders or fewer steps.\"}")
+            break
+        }
+        results.push(result)
+        if ok { completed += 1 } else {
+            failed += 1
+            if stop { break }
+        }
+    }
+    results.push("]")
+    "{\"completed\":$completed,\"failed\":$failed,\"results\":$results}"
+}
+
+priv fn serve_request(mut s: ServeSession, roots: ServeRoots, req: std.json.Value, budget: u64) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    if !req.is_object() { fail .Invalid("Expected a request object.") }
+    check_keys("request", req, "id method params")?
+    let method = string(req, "method", "")?
+    let p = serve_params(req)?
+    if method == "batch" { return serve_batch(mut s, roots, p, budget)? }
+    serve_method(mut s, roots, method, p)?
+}
+
+fn serve_frame(mut s: ServeSession, roots: ServeRoots, data: [u8]) -> str needs { std.os.Libc, photobleed.formats.Codec } {
+    let req = std.json.decode_value_bytes(data, 64) ?? return serve_failure("null", "Invalid JSON request.")
+    let id = if req.get_view("id") is .Some(v) { v.encode() } else { "null" }
+    let response = try {
+        let result = serve_request(mut s, roots, req, SERVE_REPLY_LIMIT - id.len() - 64)?
+        "{\"id\":$id,\"ok\":true,\"result\":$result}"
+    } catch {
+        Problem.Invalid(reason) | Problem.Usage(reason) => serve_failure(id, reason)
+    }
+    if response.len() >= SERVE_REPLY_LIMIT { return serve_failure(id, "Reply is too large.") }
+    response
+}
+
+priv fn serve_reply(mut s: ServeSession, roots: ServeRoots, data: [u8]) needs { std.os.Libc, photobleed.formats.Codec, std.sys.Stdio } fails { Problem } {
+    for ch in data {
+        if ch != 32 && ch != 9 && ch != 13 {
+            let response = serve_frame(mut s, roots, data)
+            std.sys.Stdio.write_out_no_sigpipe("$response\n") ?? fail .Invalid("Cannot write the serve reply.")
+            return
+        }
+    }
+}
+
+// Read bounded chunks so a peer can send several commands in one write, or
+// pause mid-request. Discard an overlong line through LF without buffering it.
+fn serve(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.Codec, std.sys.Stdio } fails { Problem, photobleed.formats.Error } {
+    let roots = serve_roots(args)?
+    defer ServeRoots.close(move roots)
+    let s = ServeSession.new()
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    let discard = false
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in_max(mut chunk, 16384) ?? fail .Invalid("Cannot read standard input.")
+        if n == 0 { break }
+        let data = chunk.view_of()
+        let at = 0u64
+        while at < n {
+            let end = std.bytes.find_byte(data, at, n, 10)
+            if !discard && pending.len() + end - at > SERVE_REQUEST_LIMIT {
+                discard = true
+                pending.clear()
+                let error = serve_failure("null", "Request exceeds 1 MiB.")
+                std.sys.Stdio.write_out_no_sigpipe("$error\n") ?? fail .Invalid("Cannot write the serve reply.")
+            }
+            if !discard { pending.push_bytes(data[at..end]) }
+            if end < n {
+                if !discard { serve_reply(mut s, roots, pending.view_of())? }
+                pending.clear()
+                discard = false
+            }
+            at = end + 1
+        }
+    }
+    if !discard { serve_reply(mut s, roots, pending.view_of())? }
+    0
+}

@@ -1,0 +1,154 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Edge coverage follows storytold/photocraft 0766dece: crates/algo/src/selection/marquee.rs, crates/algo/src/selection.rs.
+// Antialiased shapes, filled and outlined in pixels.
+namespace photobleed.engine
+
+pub enum Shape {
+    Rect { r: Rect },
+    RoundRect { r: Rect, radius: f32 },
+    Ellipse { r: Rect },
+    /// A bar with flat ends, painted with the fill colour, or the stroke colour without a fill.
+    Line { x0: f32, y0: f32, x1: f32, y1: f32, width: f32 },
+    /// Closed; overlapping parts follow the even-odd rule.
+    Polygon { points: Vec<Point> },
+}
+
+/// The stroke is centred on the outline.
+@derive(Copy, Eq, Show)
+pub struct ShapeStyle { pub fill: Option<Rgba>, pub stroke: Option<Rgba>, pub stroke_width: f32 }
+
+/// Signed distance from a pixel centre to a rectangle with rounded corners, negative inside.
+priv fn round_rect_distance(r: Rect, radius: f32, x: f32, y: f32) -> f32 {
+    let hw = r.w.to_f32() / 2.0
+    let hh = r.h.to_f32() / 2.0
+    let k = radius.clamp(0.0, hw.min(hh))
+    let qx = (x - (r.x.to_f32() + hw)).abs() - hw + k
+    let qy = (y - (r.y.to_f32() + hh)).abs() - hh + k
+    let ox = qx.max(0.0)
+    let oy = qy.max(0.0)
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - k
+}
+
+/// Distance to the ellipse, exact to first order near the outline.
+priv fn ellipse_distance(r: Rect, x: f32, y: f32) -> f32 {
+    let rx = r.w.to_f32() / 2.0
+    let ry = r.h.to_f32() / 2.0
+    let dx = x - (r.x.to_f32() + rx)
+    let dy = y - (r.y.to_f32() + ry)
+    let gx = dx / (rx * rx)
+    let gy = dy / (ry * ry)
+    let slope = (gx * gx + gy * gy).sqrt()
+    if slope <= 0.0 { return -rx.min(ry) }
+    let f = ((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry)).sqrt()
+    (f - 1.0) * f / slope
+}
+
+priv fn segment_distance(a: Point, b: Point, x: f32, y: f32) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let n = dx * dx + dy * dy
+    let t = if n > 0.0 { (((x - a.x) * dx + (y - a.y) * dy) / n).clamp(0.0, 1.0) } else { 0.0 }
+    let ex = x - (a.x + dx * t)
+    let ey = y - (a.y + dy * t)
+    (ex * ex + ey * ey).sqrt()
+}
+
+priv fn outline_distance(points: [Point], x: f32, y: f32) -> f32 {
+    let best: f32 = 1000000.0
+    for i in 0..points.len() { best = best.min(segment_distance(points[i], points[(i + 1) % points.len()], x, y)) }
+    best
+}
+
+/// Corners of the bar along the line.
+priv fn line_corners(x0: f32, y0: f32, x1: f32, y1: f32, width: f32) -> Vec<Point> {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let n = (dx * dx + dy * dy).sqrt()
+    if n <= 0.0 { return [] }
+    let ox = -dy / n * width / 2.0
+    let oy = dx / n * width / 2.0
+    [Point { x: x0 + ox, y: y0 + oy }, Point { x: x1 + ox, y: y1 + oy }, Point { x: x1 - ox, y: y1 - oy }, Point { x: x0 - ox, y: y0 - oy }]
+}
+
+priv fn good_point(x: f32, y: f32) -> bool { finite(x) && finite(y) && x.abs() <= 1000000.0 && y.abs() <= 1000000.0 }
+
+/// Not empty, and within a million pixels of the origin.
+priv fn good_rect(r: Rect) -> bool { !r.is_empty() && r.w <= 1000000 && r.h <= 1000000 && std.num.clamp(r.x, -1000000, 1000000) == r.x && std.num.clamp(r.y, -1000000, 1000000) == r.y }
+
+priv fn Shape.is_valid(s: Shape) -> bool {
+    match s {
+        .Rect { r } => good_rect(r),
+        .RoundRect { r, radius } => good_rect(r) && finite(radius) && radius >= 0.0,
+        .Ellipse { r } => good_rect(r),
+        .Line { x0, y0, x1, y1, width } => good_point(x0, y0) && good_point(x1, y1) && finite(width) && width > 0.0 && width <= 30000.0,
+        .Polygon { points } => {
+            for p in points { if !good_point(p.x, p.y) { return false } }
+            points.len() >= 3
+        },
+    }
+}
+
+/// Draws the shape on the active layer, within the selection.
+pub fn Editor.shape(mut ed: Editor, s: Shape, style: ShapeStyle) fails { EditError } {
+    if !s.is_valid() || !finite(style.stroke_width) || style.stroke_width < 0.0 || style.stroke_width > 10000.0 { fail EditError.BadArgument }
+    let half = if style.stroke is .Some(_) { style.stroke_width / 2.0 } else { 0.0 }
+    let pad = half.ceil().to_i32() + 1
+    let points: Vec<Point> = match s {
+        .Line { x0, y0, x1, y1, width } => line_corners(x0, y0, x1, y1, width),
+        .Polygon { points: p } => p.slice(0, p.len()),
+        _ => [],
+    }
+    let is_line = s is .Line { .. }
+    let inside = match s {
+        .Rect { r } => r,
+        .RoundRect { r, .. } => r,
+        .Ellipse { r } => r,
+        _ => polygon_bounds(points),
+    }
+    let around = grown(inside, pad)
+    let i = ed.begin_paint(if is_line { "Line Tool" } else { "Draw Shape" }, around)?
+    let fill = if is_line && style.fill is .None { style.stroke } else { style.fill }
+    if fill is .Some(c) {
+        let src = Px.from_rgba(c)
+        let area = inside.intersect(ed.doc.rect())
+        let cover = polygon_cover(points, area)
+        ed.paint_area(i, area, BlendMode.Normal, 1.0, false, |x: i32, y: i32| -> Px {
+            let k = match s {
+                .Rect { .. } => 1.0,
+                .RoundRect { r, radius } => (0.5 - round_rect_distance(r, radius, x.to_f32() + 0.5, y.to_f32() + 0.5)).clamp(0.0, 1.0),
+                .Ellipse { r } => ellipse_cover(r, x, y),
+                _ => cover[(y - area.y).to_u64() * area.w.to_u64() + (x - area.x).to_u64()],
+            }
+            Px { r: src.r, g: src.g, b: src.b, a: src.a * k }
+        })
+    }
+    if !is_line && half > 0.0 && style.stroke is .Some(c) {
+        let src = Px.from_rgba(c)
+        ed.paint_area(i, around, BlendMode.Normal, 1.0, false, |x: i32, y: i32| -> Px {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let d = match s {
+                .Rect { r } => square_stroke(r, half, x, y),
+                .RoundRect { r, radius } => 0.5 - (round_rect_distance(r, radius, px, py).abs() - half),
+                .Ellipse { r } => 0.5 - (ellipse_distance(r, px, py).abs() - half),
+                _ => 0.5 - (outline_distance(points, px, py) - half),
+            }
+            Px { r: src.r, g: src.g, b: src.b, a: src.a * d.clamp(0.0, 1.0) }
+        })
+    }
+    ed.commit()
+}
+
+/// Coverage of a rectangle's outline, with square corners.
+priv fn square_stroke(r: Rect, half: f32, x: i32, y: i32) -> f32 {
+    let x0 = r.x.to_f32()
+    let y0 = r.y.to_f32()
+    let x1 = (r.x + r.w).to_f32()
+    let y1 = (r.y + r.h).to_f32()
+    let outer = overlap(x, x0 - half, x1 + half) * overlap(y, y0 - half, y1 + half)
+    outer - overlap(x, x0 + half, x1 - half) * overlap(y, y0 + half, y1 - half)
+}
+
+/// Length of the unit interval at `v` that lies in lo..hi.
+priv fn overlap(v: i32, lo: f32, hi: f32) -> f32 { ((v + 1).to_f32().min(hi) - v.to_f32().max(lo)).max(0.0) }

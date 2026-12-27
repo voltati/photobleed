@@ -1,0 +1,230 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft apps/photocraft-cli/src/{actions,batch}.rs
+namespace photobleed.cli
+
+struct Batch {
+    input: str = "", output: str = "", actions: str = "", action: str = "",
+    format: str = "", naming: str = "", log: str = "", start: u64 = 1, quality: i32 = 0,
+    recursive: bool = false, in_place: bool = false, stop: bool = false
+}
+
+fn batch_options(args: [str]) -> Batch fails { Problem } {
+    let b = Batch {}
+    let seen = Set.new<str>()
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        let flag = pair.before.clone()
+        if !seen.insert(move flag.clone()) { fail .Usage("Repeated $flag.") }
+        if arg == "--recursive" { b.recursive = true; continue }
+        if arg == "--in-place" { b.in_place = true; continue }
+        if arg == "--stop-on-error" { b.stop = true; continue }
+        let v = pair.after.clone()
+        if arg == flag {
+            if i == args.len() || std.text.starts_with(args[i], "-") { fail .Usage("Missing value for $flag.") }
+            v = args[i].clone()
+            i += 1
+        }
+        if v == "" { fail .Usage("Missing value for $flag.") }
+        match flag {
+            "--actions" => b.actions = v.clone()
+            "--action" => b.action = v.clone()
+            "--in" => b.input = v.clone()
+            "--out" => b.output = v.clone()
+            "--error-log" => b.log = v.clone()
+            "--naming" => b.naming = v.clone()
+            "--format" => b.format = std.text.ascii_lower_str(std.text.strip_prefix(v, ".") ?? v.clone())
+            "--start-serial" => {
+                b.start = std.num.parse_u64(v) ?? fail .Usage("Invalid serial number.")
+                if b.start == 0 || b.start > 4294967295 { fail .Usage("Invalid serial number.") }
+            }
+            "--quality" => {
+                b.quality = std.num.parse_i32(v) ?? fail .Usage("Use --quality 1 to 100.")
+                if b.quality < 1 || b.quality > 100 { fail .Usage("Use --quality 1 to 100.") }
+            }
+            _ => fail .Usage("Unexpected batch flag $flag.")
+        }
+    }
+    if b.input == "" || b.output == "" || b.actions == "" { fail .Usage("Batch requires --actions FILE --in DIR --out DIR.") }
+    if b.format != "" && !supported(b.format) { fail .Usage("Unsupported output format.") }
+    b
+}
+
+priv fn action_list(list: std.json.Value, action: str) -> Vec<Step> fails { Problem } {
+    if !list.is_array() { fail .Invalid("Expected a JSON array of actions.") }
+    let out = Vec.new<Step>()
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? fail .Invalid("Missing action.")
+        if has(item, "steps") && has(item, "name") {
+            if action == "" && list.len() != 1 { fail .Usage("Choose a named action with --action NAME.") }
+            if action == "" || string(item, "name", "")? == action {
+                let steps = item.get_view("steps") ?? fail .Invalid("Missing action steps.")
+                if action != "" && !steps.is_array() { fail .Invalid("Expected a list of steps.") }
+                return simple_steps(steps)?
+            }
+        }
+    }
+    if action != "" { fail .Invalid("No action named $action.") }
+    out = simple_steps(list)?
+    out
+}
+
+// PhotoCraft engine-core/src/actions_record.rs. Batch writes its own output
+// and has no view. Ignore only the shell commands recorded by the desktop.
+priv fn batch_shell_step(id: str) -> bool {
+    match id {
+        "file.save" | "file.saveAs" | "file.saveACopy" | "file.export.exportAs" => true
+        "view.fitOnScreen" | "view.actualPixels" | "view.zoomIn" | "view.zoomOut" => true
+        _ => false
+    }
+}
+
+priv fn simple_steps(list: std.json.Value) -> Vec<Step> fails { Problem } {
+    if !list.is_array() { fail .Invalid("Expected a JSON array of steps.") }
+    let out = Vec.new<Step>()
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? fail .Invalid("Missing action.")
+        let id = ""
+        let p = object("{}")?
+        if item.is_array() && item.len() == 2 {
+            let cmd = item.at_view(0) ?? fail .Invalid("Missing command.")
+            id = cmd.as_str() ?? fail .Invalid("Expected a command ID.")
+            p = item.at(1) ?? fail .Invalid("Missing parameters.")
+        } else if item.is_object() {
+            id = string(item, "command", string(item, "id", "")?)?
+            if has(item, "params") { p = item.get("params") ?? fail .Invalid("Missing parameters.") }
+        } else {
+            id = item.as_str() ?? fail .Invalid("Expected an action step.")
+        }
+        if id == "" || !p.is_object() { fail .Invalid("Invalid command or parameters at step $i.") }
+        if batch_shell_step(id) { continue }
+        out.push(move Step { id: move id, params: move p })
+    }
+    out
+}
+
+fn actions(root: std.json.Value, action: str) -> Vec<Step> fails { Problem } {
+    if root.get_view("actions") is .Some(a) { return action_list(a, action)? }
+    if root.get_view("steps") is .Some(v) { return action_list(v, action)? }
+    action_list(root, action)?
+}
+
+priv fn supported(ext: str) -> bool {
+    photobleed.formats.editable(ext) || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+}
+
+priv fn collect(dir: str, output: str, recursive: bool, depth: u64, mut paths: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    if depth > 64 { fail .Invalid("Too many nested folders.") }
+    let entries = std.sys.Fs.list(dir) ?? fail .Invalid("Cannot list $dir.")
+    let files = Vec.new<str>()
+    let folders = Vec.new<str>()
+    for e in entries {
+        if e.kind == .File && supported(photobleed.formats.extension(e.name)) { files.push(move std.path.join(dir, e.name)) }
+        if e.kind == .Dir && recursive { folders.push(move std.path.join(dir, e.name)) }
+    }
+    files.sort()
+    for path in files { paths.push(move path.clone()) }
+    folders.sort()
+    // Exclude the destination subtree on repeat runs, including aliases.
+    // Compare children only so an explicit in-place run still visits its root.
+    for child in folders {
+        if !same_file(child, output) { collect(child, output, recursive, depth + 1, mut paths)? }
+    }
+}
+
+fn batch_target(b: Batch, path: str, ext: str, index: u64) -> str fails { Problem } {
+    let file = std.path.file_name(path) ?? fail .Invalid("Invalid input path.")
+    let stem = (std.text.rsplit_once(file, ".") ?? fail .Invalid("Missing image extension.")).before
+    let serial = b.start + index
+    let pattern = if b.naming.is_empty() { "{name}.{ext}" } else { b.naming.clone() }
+    let leaf = std.text.replace(pattern, "{ext}", ext)
+    leaf = std.text.replace(leaf, "{serial}", "$serial")
+    for width in 1u64..11 {
+        let padded = "$serial"
+        while padded.len() < width { padded = "0$padded" }
+        leaf = std.text.replace(leaf, "{serial:$width}", padded)
+    }
+    let rest = std.text.replace(leaf, "{name}", "")
+    if std.text.contains(rest, "{") || std.text.contains(rest, "}") { fail .Usage("Unknown --naming token.") }
+    leaf = std.text.replace(leaf, "{name}", stem)
+    if leaf == "" || leaf == "." || leaf == ".." || std.text.contains(leaf, "/") || std.text.contains(leaf, "\\") {
+        fail .Usage("Batch names must be single filenames.")
+    }
+    std.path.join(b.output, leaf)
+}
+
+priv struct Job { src: str, dst: str, ext: str }
+
+priv fn jobs(b: Batch) -> Vec<Job> needs { std.sys.Fs } fails { Problem } {
+    if !b.in_place && same_file(b.input, b.output) { fail .Invalid("Use --in-place to replace inputs.") }
+    let inputs = Vec.new<str>()
+    collect(b.input, b.output, b.recursive, 0, mut inputs)?
+    let seen = Set.new<str>()
+    let out = Vec.new<Job>()
+    if b.log != "" && same_file(b.log, b.actions) { fail .Invalid("The log would replace the actions file.") }
+    for i in 0..inputs.len() {
+        let src = inputs[i].clone()
+        let ext = if b.format == "" { photobleed.formats.extension(src) } else { b.format.clone() }
+        let dst = batch_target(b, src, ext, i)?
+        let resolved = std.sys.Fs.resolve(dst) ?? fail .Invalid("Cannot resolve $dst.")
+        if !seen.insert(move resolved.clone()) { fail .Invalid("Several files would write $dst. Include {serial} in --naming.") }
+        if same_file(dst, b.actions) || b.log != "" && (same_file(b.log, src) || same_file(b.log, dst)) {
+            fail .Invalid("Batch paths overlap the log or actions file.")
+        }
+        if (try std.sys.Fs.stat(resolved)) is .Ok(target) {
+            for j in 0..inputs.len() {
+                if i == j && b.in_place { continue }
+                let candidate = std.sys.Fs.stat(inputs[j]) ?? fail .Invalid("An input disappeared.")
+                if target.file_id().is_some() && target.file_id() == candidate.file_id() {
+                    fail .Invalid("Output $dst would replace an input.")
+                }
+            }
+        }
+        out.push(move Job { src: move src, dst: move dst, ext: move ext })
+    }
+    out
+}
+
+fn batch(args: [str]) -> u8 needs { photobleed.formats.IO, std.sys.Stdio } fails { Problem } {
+    let b = batch_options(args)?
+    let bytes = std.sys.Fs.read_regular_bounded(b.actions, 8388608) ?? fail .Invalid("Cannot read actions JSON.")
+    let root = std.json.Value.parse_bytes(bytes) ?? fail .Invalid("Invalid actions JSON.")
+    let steps = actions(root, b.action)?
+    std.sys.Fs.make_dir_all(b.output) ?? fail .Invalid("Cannot create the output folder.")
+    let tasks = jobs(b)?
+    let succeeded = 0u64
+    let failed = 0u64
+    let log = "Start Batch\r\n\r\n"
+    for job in tasks {
+        let message = try {
+            let doc = open_input(job.src, job.dst, job.ext)?
+            let result = execute(move doc, steps, false)?
+            write_output(result, job.dst, job.ext, b.quality)?
+            ""
+        } catch {
+            Problem.Invalid(reason) | Problem.Usage(reason) => reason.clone()
+            e => photobleed.formats.describe(e)
+        }
+        if message == "" { succeeded += 1 }
+        else {
+            failed += 1
+            let path = job.src.clone()
+            std.sys.Stdio.eprintln("FAIL $path: $message")
+            if b.log != "" { log.push("$path: $message\r\n") }
+            if b.stop { break }
+        }
+    }
+    if b.log != "" {
+        log.push("End Batch\r\n")
+        let data = Vec.new<u8>()
+        data.push_u16_be(0xfeff)
+        for u in std.utf16.utf8_to_utf16(log) { data.push_u16_be(u) }
+        let log_path = std.sys.Fs.resolve(b.log) ?? fail .Invalid("Cannot resolve batch log path.")
+        std.sys.Fs.write(log_path, data) ?? fail .Invalid("Cannot write the batch log.")
+    }
+    line("$succeeded succeeded, $failed failed")?
+    if failed == 0 { 0 } else { 1 }
+}

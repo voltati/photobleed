@@ -1,0 +1,413 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Behaviour follows storytold/photocraft 0766dece: crates/algo/src/resample.rs, crates/algo/src/transform.rs, crates/engine/src/cmd.
+// Changes of the canvas and of a layer's geometry.
+namespace photobleed.engine
+
+/// Around the layer's centre: scale (negative mirrors), then turn clockwise, then move.
+@derive(Copy, Eq, Show)
+pub struct Transform { pub scale_x: f32, pub scale_y: f32, pub degrees: f32, pub dx: f32, pub dy: f32 }
+
+/// Pixels all layers together may grow to in Image Size: 2 GB.
+priv const MOST_PIXELS: u64 = 536870912
+
+/// Cuts the image to `r`.
+pub fn Editor.crop(mut ed: Editor, r: Rect) fails { EditError } {
+    if !valid_size(r.w, r.h) || r.x != coord(r.x) || r.y != coord(r.y) { fail EditError.BadSize }
+    let masks = ed.changed_masks(.Frame(r))?
+    ed.begin("Crop")
+    ed.reframe(r, true, move masks)
+    ed.commit()
+}
+
+/// Crops to the box around the selection and deselects.
+pub fn Editor.crop_to_selection(mut ed: Editor) fails { EditError } {
+    if ed.doc.selection is .None { fail EditError.NoSelection }
+    let r = ed.selected_rect()
+    let masks = ed.changed_masks(.Frame(r))?
+    ed.begin("Crop")
+    ed.swap_selection(.None)
+    ed.reframe(r, true, move masks)
+    ed.commit()
+}
+
+/// Sets the pixels per inch, 1 to 30000. The pixels stay.
+pub fn Editor.set_resolution(mut ed: Editor, dpi: f32) fails { EditError } {
+    if !finite(dpi) || dpi < 1.0 || dpi > 30000.0 { fail EditError.BadArgument }
+    ed.begin("Image Size")
+    ed.doc.dpi = dpi
+    ed.commit()
+}
+
+/// Changes the canvas and leaves the pixels alone. The anchor, 0 to 1 on each axis, is the point that stays.
+pub fn Editor.resize_canvas(mut ed: Editor, w: i32, h: i32, anchor_x: f32, anchor_y: f32) fails { EditError } {
+    if !valid_size(w, h) { fail EditError.BadSize }
+    let x = ((w - ed.doc.width).to_f32() * unit_or(anchor_x, 0.5)).floor().to_i32()
+    let y = ((h - ed.doc.height).to_f32() * unit_or(anchor_y, 0.5)).floor().to_i32()
+    let r = Rect.new(-x, -y, w, h)
+    let masks = ed.changed_masks(.Frame(r))?
+    ed.begin("Canvas Size")
+    ed.reframe(r, false, move masks)
+    ed.commit()
+}
+
+/// Makes `r` the canvas, with the masks as seen from it. `cut` drops the pixels outside it.
+/// Masks keep their values there, as in PhotoCraft.
+fn Editor.reframe(mut ed: Editor, r: Rect, cut: bool, move masks: Vec<Option<Mask>>) {
+    for i in 0..ed.doc.layers.len() {
+        let b = ed.doc.layers[i].bounds()
+        let part = b.intersect(r)
+        if ed.doc.is_background(ed.doc.layers[i].id) && b != r {
+            let im = background_frame(ed.doc.layers[i], r, ed.paper)
+            ed.swap_image(i, move im)
+            ed.doc.layers[i].x = r.x
+            ed.doc.layers[i].y = r.y
+        } else if cut && ed.doc.layers[i].is_pixel() && part != b {
+            let im = ed.doc.layers[i].image.cropped(Rect.new(part.x - b.x, part.y - b.y, part.w, part.h))
+            ed.swap_image(i, move im)
+            ed.doc.layers[i].x = if part.is_empty() { r.x } else { part.x }
+            ed.doc.layers[i].y = if part.is_empty() { r.y } else { part.y }
+        }
+        ed.doc.layers[i].x = coord(coord(ed.doc.layers[i].x) - r.x)
+        ed.doc.layers[i].y = coord(coord(ed.doc.layers[i].y) - r.y)
+    }
+    ed.put_masks(move masks)
+    if ed.doc.selection is .Some(m) {
+        let framed = m.cropped(r, 0)
+        ed.swap_selection(if framed.bounds().is_empty() { .None } else { .Some(move framed) })
+    }
+    ed.doc.width = r.w
+    ed.doc.height = r.h
+}
+
+/// Scales the whole document.
+pub fn Editor.resize_image(mut ed: Editor, w: i32, h: i32, method: Resample) fails { EditError } {
+    if !valid_size(w, h) { fail EditError.BadSize }
+    if w == ed.doc.width && h == ed.doc.height { return }
+    let sx = w.to_f64() / ed.doc.width.to_f64()
+    let sy = h.to_f64() / ed.doc.height.to_f64()
+    let before: u64 = 0
+    let after: u64 = 0
+    for l in ed.doc.layers {
+        let t = scaled_rect(l.bounds(), sx, sy)
+        if l.bounds().is_empty() { continue }
+        if !valid_size(t.w, t.h) { fail EditError.BadSize }
+        before = before + l.image.width.to_u64() * l.image.height.to_u64()
+        after = after + t.w.to_u64() * t.h.to_u64()
+    }
+    if after > MOST_PIXELS && after > before { fail EditError.BadSize }
+    let canvas = ed.doc.rect()
+    let size = Rect.new(0, 0, w, h)
+    let masks = ed.changed_masks(.Scale(sx, sy, w, h, method))?
+    ed.begin("Image Size")
+    for i in 0..ed.doc.layers.len() {
+        let b = ed.doc.layers[i].bounds()
+        let to = scaled_rect(b, sx, sy)
+        if !b.is_empty() {
+            let im = scale_plane(ed.doc.layers[i].image, b, canvas.union(b), sx, sy, to, method)
+            ed.swap_image(i, move im)
+        }
+        ed.doc.layers[i].x = to.x
+        ed.doc.layers[i].y = to.y
+    }
+    ed.put_masks(move masks)
+    if ed.doc.selection is .Some(m) {
+        let scaled = image_mask(scale_plane(mask_image(m), canvas, canvas, sx, sy, size, method))
+        ed.swap_selection(if scaled.bounds().is_empty() { .None } else { .Some(move scaled) })
+    }
+    ed.doc.width = w
+    ed.doc.height = h
+    ed.commit()
+}
+
+/// The whole pixels the scaled rectangle touches.
+priv fn scaled_rect(r: Rect, sx: f64, sy: f64) -> Rect {
+    let e = 0.000001
+    let x0 = (r.x.to_f64() * sx + e).floor().to_i32()
+    let y0 = (r.y.to_f64() * sy + e).floor().to_i32()
+    let x1 = ((r.x.to_f64() + r.w.to_f64()) * sx - e).ceil().to_i32()
+    let y1 = ((r.y.to_f64() + r.h.to_f64()) * sy - e).ceil().to_i32()
+    if r.is_empty() { return Rect.new(coord(x0), coord(y0), 0, 0) }
+    Rect.new(coord(x0), coord(y0), std.num.max(coord(x1) - coord(x0), 1), std.num.max(coord(y1) - coord(y0), 1))
+}
+
+/// Turns the document clockwise in quarters.
+pub fn Editor.rotate_canvas(mut ed: Editor, quarter_turns: i32) fails { EditError } {
+    let q = ((quarter_turns % 4) + 4) % 4
+    if q == 0 { return }
+    let w = ed.doc.width
+    let h = ed.doc.height
+    let masks = ed.changed_masks(.Turn(q))?
+    ed.begin("Rotate Canvas")
+    for i in 0..ed.doc.layers.len() {
+        let b = ed.doc.layers[i].bounds()
+        if !b.is_empty() {
+            let im = ed.doc.layers[i].image.turned(q)
+            ed.swap_image(i, move im)
+        }
+        let x = coord(b.x)
+        let y = coord(b.y)
+        ed.doc.layers[i].x = if q == 1 { h - y - b.h } else if q == 2 { w - x - b.w } else { y }
+        ed.doc.layers[i].y = if q == 1 { x } else if q == 2 { h - y - b.h } else { w - x - b.w }
+    }
+    ed.put_masks(move masks)
+    if ed.doc.selection is .Some(m) {
+        let turned = image_mask(mask_image(m).turned(q))
+        ed.swap_selection(.Some(move turned))
+    }
+    if q != 2 {
+        ed.doc.width = h
+        ed.doc.height = w
+    }
+    ed.commit()
+}
+
+/// Mirrors the document.
+pub fn Editor.flip_canvas(mut ed: Editor, horizontal: bool) fails { EditError } {
+    let masks = ed.changed_masks(.Flip(horizontal))?
+    ed.begin(if horizontal { "Flip Canvas Horizontal" } else { "Flip Canvas Vertical" })
+    for i in 0..ed.doc.layers.len() {
+        let b = ed.doc.layers[i].bounds()
+        if !b.is_empty() {
+            let im = ed.doc.layers[i].image.flipped(horizontal)
+            ed.swap_image(i, move im)
+        }
+        if horizontal { ed.doc.layers[i].x = ed.doc.width - coord(b.x) - b.w } else { ed.doc.layers[i].y = ed.doc.height - coord(b.y) - b.h }
+    }
+    ed.put_masks(move masks)
+    if ed.doc.selection is .Some(m) {
+        let flipped = image_mask(mask_image(m).flipped(horizontal))
+        ed.swap_selection(.Some(move flipped))
+    }
+    ed.commit()
+}
+
+/// A pixel layer that may change, by id.
+fn Editor.movable(ed: Editor, id: u64) -> u64 fails { EditError } {
+    let i = ed.find(id)?
+    if ed.doc.layers[i].locked { fail EditError.Locked }
+    if !ed.doc.layers[i].is_pixel() { fail EditError.NotPixel }
+    i
+}
+
+/// Mirrors the layer and its mask about the middle of its pixels, or the selected part about the middle of the selection.
+pub fn Editor.flip_layer(mut ed: Editor, id: u64, horizontal: bool) fails { EditError } {
+    let i = ed.movable(id)?
+    let t = Transform { scale_x: if horizontal { -1.0 } else { 1.0 }, scale_y: if horizontal { 1.0 } else { -1.0 }, degrees: 0.0, dx: 0.0, dy: 0.0 }
+    ed.transform_at(i, if horizontal { "Flip Horizontal" } else { "Flip Vertical" }, t, Resample.Nearest)?
+}
+
+/// Scales, turns and moves the layer and its mask. With a selection only the selected pixels and mask values
+/// change, about the middle of the selection, which goes along. Fails when none of the layer is selected.
+pub fn Editor.transform_layer(mut ed: Editor, id: u64, t: Transform, method: Resample) fails { EditError } {
+    let i = ed.movable(id)?
+    for v in [t.scale_x, t.scale_y, t.degrees, t.dx, t.dy] { if !finite(v) || v.abs() > 1000000.0 { fail EditError.BadArgument } }
+    if t.scale_x == 0.0 || t.scale_y == 0.0 { fail EditError.BadArgument }
+    ed.transform_at(i, "Free Transform", t, method)?
+}
+
+fn Editor.transform_at(mut ed: Editor, i: u64, label: str, t: Transform, method: Resample) fails { EditError } {
+    let content = ed.doc.layers[i].image.content_bounds()
+    if content.is_empty() { return }
+    let from = Rect.new(ed.doc.layers[i].x + content.x, ed.doc.layers[i].y + content.y, content.w, content.h)
+    if ed.doc.selection is .Some(_) { return ed.transform_selected(i, label, t, method)? }
+    let p = Placement.new(from, t)?
+    let to = p.place(ed.doc.layers[i].image.cropped(content), from, true, method)?
+    let changed: Option<Mask> = .None
+    if ed.doc.layers[i].mask is .Some(m) {
+        let part = m.content()
+        if part.is_empty() { changed = .Some(m.duplicate()) } else {
+            if !valid_size(part.w, part.h) { fail EditError.BadSize }
+            let moved = p.place(m.image_at(part), part, false, smooth(method))?
+            let base = Mask.filled(m.width, m.height, m.outside)
+            changed = .Some(mask_of(m.width, m.height, m.outside, [base.under(moved.image, moved.at)])?)
+        }
+    }
+    ed.begin(label)
+    ed.doc.background_to_layer(ed.doc.layers[i].id)
+    ed.swap_image(i, move to.image)
+    ed.doc.layers[i].x = to.at.x
+    ed.doc.layers[i].y = to.at.y
+    if changed is .Some(_) { ed.swap_mask(i, move changed) }
+    ed.commit()
+}
+
+/// Masks are sampled softly at most: a sharp filter would add rims.
+priv fn smooth(method: Resample) -> Resample { if method == Resample.Nearest { method } else { Resample.Bilinear } }
+
+/// Transforms the selected pixels, the same part of the mask, and the selection.
+fn Editor.transform_selected(mut ed: Editor, i: u64, label: str, t: Transform, method: Resample) fails { EditError } {
+    let none: Option<Mask> = .None
+    let sel = if ed.doc.selection is .Some(m) { m.duplicate() } else { return }
+    let box = sel.bounds()
+    let l: view Layer = ed.doc.layers[i]
+    let content = l.image.content_bounds()
+    if box.intersect(Rect.new(l.x + content.x, l.y + content.y, content.w, content.h)).is_empty() { fail EditError.BadArgument }
+    let c = ed.lift_selected(i)?
+    let p = Placement.new(box, t)?
+    let to = p.place(c.piece, c.at, true, method)?
+    let old = ed.doc.layers[i].bounds()
+    let bounds = old.union(to.at)
+    let out = c.laid(old, to.at, to.image)?
+    let changed = none
+    if ed.doc.layers[i].mask is .Some(m) {
+        // The values that move, as much as they are selected; `outside` takes their place.
+        let lifted = m.image_at(box)
+        let rest = m.duplicate()
+        let k: u64 = 3
+        for y in box.y..box.y + box.h {
+            for x in box.x..box.x + box.w {
+                let share = unit(sel.get(x, y))
+                lifted.pixels[k] = sel.get(x, y)
+                rest.set(x, y, to_byte(lerp(unit(m.get(x, y)), unit(m.outside), share)))
+                k = k + 4
+            }
+        }
+        let moved = p.place(lifted, box, true, smooth(method))?
+        let parts = rest.parts(0, 0)
+        parts.push(rest.under(moved.image, moved.at))
+        changed = .Some(mask_of(m.width, m.height, m.outside, parts)?)
+    }
+    let shape = Image.filled(box.w, box.h, Rgba.white())
+    let k: u64 = 3
+    for y in box.y..box.y + box.h {
+        for x in box.x..box.x + box.w {
+            shape.pixels[k] = sel.get(x, y)
+            k = k + 4
+        }
+    }
+    let moved = p.place(shape, box, true, smooth(method))?
+    let outline = Mask.filled(sel.width, sel.height, 0)
+    let part = moved.at.intersect(ed.doc.rect())
+    for y in part.y..part.y + part.h {
+        for x in part.x..part.x + part.w { outline.set(x, y, moved.image.get(x - moved.at.x, y - moved.at.y).a) }
+    }
+    ed.begin(label)
+    ed.swap_image(i, move out)
+    ed.doc.layers[i].x = bounds.x
+    ed.doc.layers[i].y = bounds.y
+    if changed is .Some(_) { ed.swap_mask(i, move changed) }
+    ed.reselect(.Some(move outline))
+    ed.commit()
+}
+
+/// Selected pixels, those under `at`, and the layer's image without them.
+struct Lifted { piece: Image, at: Rect, rest: Image }
+
+/// Splits the layer's pixels: the selection takes its share of their alpha, up to all of it.
+fn Editor.lift_selected(ed: Editor, i: u64) -> Lifted fails { EditError } {
+    let l: view Layer = ed.doc.layers[i]
+    let sel = ed.selected()?
+    let r = sel.bounds().intersect(l.bounds())
+    if r.is_empty() { fail EditError.NoSelection }
+    let piece = l.image.cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
+    let rest = l.image.duplicate()
+    let background = ed.doc.is_background(l.id)
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let c = piece.get(x - r.x, y - r.y)
+            let taken = std.num.min(c.a, sel.get(x, y))
+            piece.set(x - r.x, y - r.y, if taken == 0 { Rgba.clear() } else { Rgba { a: taken, ..c } })
+            // PhotoCraft transform_cmds.rs, Vacated::split. A selected part
+            // leaves the background color under its share of each opaque Background pixel.
+            let left = if background {
+                composite_px(BlendMode.Normal, Px.from_rgba(c), Px.from_rgba(ed.paper), unit(sel.get(x, y))).to_rgba()
+            } else if taken == c.a { Rgba.clear() } else { Rgba { a: c.a - taken, ..c } }
+            rest.set(x - l.x, y - l.y, left)
+        }
+    }
+    let tight = piece.content_bounds()
+    // With nothing but clear pixels selected, `at` is empty; the outline still moves.
+    Lifted { piece: piece.cropped(tight), at: Rect.new(r.x + tight.x, r.y + tight.y, tight.w, tight.h), rest: move rest }
+}
+
+/// The rest, which lies at `old`, with `top` over it at `at`. The image covers both.
+fn Lifted.laid(c: Lifted, old: Rect, at: Rect, top: Image) -> Image fails { EditError } {
+    let all = old.union(at)
+    if !valid_size(all.w, all.h) { fail EditError.BadSize }
+    let out = c.rest.cropped(Rect.new(all.x - old.x, all.y - old.y, all.w, all.h))
+    for y in 0..at.h {
+        for x in 0..at.w {
+            let p = top.get(x, y)
+            if p.a == 0 { continue }
+            let ox = x + at.x - all.x
+            let oy = y + at.y - all.y
+            let under = out.get(ox, oy)
+            out.set(ox, oy, if p.a == 255 || under.a == 0 { p } else { composite_px(BlendMode.Normal, Px.from_rgba(under), Px.from_rgba(p), 1.0).to_rgba() })
+        }
+    }
+    out
+}
+
+/// How a transform about the middle of a box places what lies in and around the box.
+@derive(Copy)
+priv struct Placement { box: Rect, flip_x: bool, flip_y: bool, degrees: f32, w: f64, h: f64, nx: f64, ny: f64 }
+
+priv struct Placed { image: Image, at: Rect }
+
+/// The scaled box has whole sides.
+priv fn Placement.new(box: Rect, t: Transform) -> Placement fails { EditError } {
+    let w = (box.w.to_f64() * t.scale_x.abs().to_f64()).round().max(1.0)
+    let h = (box.h.to_f64() * t.scale_y.abs().to_f64()).round().max(1.0)
+    if w > 30000.0 || h > 30000.0 || !valid_size(w.to_i32(), h.to_i32()) { fail EditError.BadSize }
+    Placement {
+        box: box, flip_x: t.scale_x < 0.0, flip_y: t.scale_y < 0.0, degrees: t.degrees, w: w, h: h,
+        nx: box.x.to_f64() + box.w.to_f64() / 2.0 + t.dx.to_f64(), ny: box.y.to_f64() + box.h.to_f64() / 2.0 + t.dy.to_f64(),
+    }
+}
+
+/// Places the image that lies at `from`. `solid` repeats its edge while scaling; otherwise it fades there.
+priv fn Placement.place(p: Placement, im: Image, from: Rect, solid: bool, method: Resample) -> Placed fails { EditError } {
+    if from.is_empty() { return Placed { image: Image.new(0, 0), at: from } }
+    let w = p.w.to_i32()
+    let h = p.h.to_i32()
+    // Where the image lies in the scaled box.
+    let q = Rect.new(from.x - p.box.x, from.y - p.box.y, from.w, from.h)
+    let out = im.duplicate()
+    if w != p.box.w || h != p.box.h {
+        let sx = p.w / p.box.w.to_f64()
+        let sy = p.h / p.box.h.to_f64()
+        let to = scaled_rect(if solid || method == Resample.Nearest { q } else { grown(q, 2) }, sx, sy)
+        if !valid_size(to.w, to.h) { fail EditError.BadSize }
+        out = scale_plane(im, q, if solid { q } else { grown(q, 100000) }, sx, sy, to, method)
+        q = to
+    }
+    if p.flip_x {
+        out = out.flipped(true)
+        q = flipped_rect(q, true, w, h)
+    }
+    if p.flip_y {
+        out = out.flipped(false)
+        q = flipped_rect(q, false, w, h)
+    }
+    let quarters = (p.degrees / 90.0).round()
+    if p.degrees == quarters * 90.0 {
+        let turns = (((quarters % 4.0).to_i32()) + 4) % 4
+        out = out.turned(turns)
+        q = turned_rect(q, turns, w, h)
+        let bw = if turns % 2 == 0 { p.w } else { p.h }
+        let bh = if turns % 2 == 0 { p.h } else { p.w }
+        let x = (p.nx - bw / 2.0 + 0.000001).floor().to_i32()
+        let y = (p.ny - bh / 2.0 + 0.000001).floor().to_i32()
+        return Placed { image: move out, at: Rect.new(coord(x + q.x), coord(y + q.y), q.w, q.h) }
+    }
+    let turn = p.degrees.to_f64() * 0.017453292519943295
+    let c = std.f64.cos(turn)
+    let s = std.f64.sin(turn)
+    // The image's middle, from the box's middle, and its half sides once turned.
+    let mx = q.x.to_f64() + q.w.to_f64() / 2.0 - p.w / 2.0
+    let my = q.y.to_f64() + q.h.to_f64() / 2.0 - p.h / 2.0
+    let cx = p.nx + c * mx - s * my
+    let cy = p.ny + s * mx + c * my
+    let hw = (q.w.to_f64() * c.abs() + q.h.to_f64() * s.abs()) / 2.0
+    let hh = (q.w.to_f64() * s.abs() + q.h.to_f64() * c.abs()) / 2.0
+    let x = (cx - hw).floor().to_i32()
+    let y = (cy - hh).floor().to_i32()
+    let to = Rect.new(x, y, (cx + hw).ceil().to_i32() - x, (cy + hh).ceil().to_i32() - y)
+    if !valid_size(to.w, to.h) { fail EditError.BadSize }
+    // Back from the document to the placed image: turn the other way around the middle.
+    let ox = p.w / 2.0 - q.x.to_f64()
+    let oy = p.h / 2.0 - q.y.to_f64()
+    let back = Affine { a: c, b: s, c: ox - c * p.nx - s * p.ny, d: -s, e: c, f: oy + s * p.nx - c * p.ny }
+    Placed { image: warp(out, back, to, method), at: to }
+}

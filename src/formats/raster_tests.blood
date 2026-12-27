@@ -1,0 +1,77 @@
+namespace photobleed.formats
+
+test "Raster codecs preserve straight alpha, matte JPEG over white and reject truncation" {
+    provide { Codec } {
+        for ext in ["png", "jpg", "webp"] {
+            let im = photobleed.engine.Image.filled(17, 7, photobleed.engine.Rgba { r: 255, g: 0, b: 0, a: 128 })
+            let buf = write_raster(move im, ext, 0)?
+            let result = read_raster(buf)?
+            assert result.width == 17 && result.height == 7
+            let c = result.get(16, 6)
+            if ext == "jpg" { assert c.a == 255 && c.r >= 250 && c.g > 120 && c.g < 135 }
+            else { assert c.a == 128 && c.r == 255 && c.b == 0 }
+            assert (try read_raster(buf[..buf.len() / 2])).is_err()
+        }
+    }
+}
+
+test "RGBA loads as Layer 0 while a JPEG keeps its Background" {
+    provide { Codec } {
+        let doc = photobleed.engine.Document.with_background(9, 3, photobleed.engine.Rgba.white())?
+        let png = encode_bytes(doc, "png", 0)?
+        let image = decode_bytes(png, "file.bin")?
+        assert image.doc.layers[0].name == "Layer 0" && image.dropped.len() == 0
+        let jpeg = decode_bytes(encode_bytes(doc, "jpg", 90)?, "photo.jpg")?
+        assert jpeg.doc.layers[0].name == "Background"
+        png[30] = png[30] ^ 1
+        assert (try decode_bytes(png, "test.png")).is_err()
+        assert (try decode_bytes(b"RIFF1234WEBPVP8X1234\x02", "animated.webp")).is_err()
+        assert (try decode_bytes(b"8BPS", "bad.psd")).is_err()
+    }
+}
+
+test "PNG borrows a full opaque layer and composites every other case" {
+    provide { Codec } {
+        for scenario in 0..13 {
+            let d = photobleed.engine.Document.new_canvas(17, 3, photobleed.engine.Rgba.white())?
+            d.layers[0].image.set(7, 1, photobleed.engine.Rgba.black())
+            match scenario {
+                0 => {}
+                1 => { d.layers[0].background = false }
+                2 => { d.layers[0].image.set(16, 2, photobleed.engine.Rgba { r: 177, g: 66, b: 55, a: 0 }) }
+                3 => { d.layers[0].image.set(7, 1, photobleed.engine.Rgba { r: 7, g: 81, b: 44, a: 254 }) }
+                4 => { d.layers[0].opacity = 0.5 }
+                5 => { d.layers[0].fill = 0.5 }
+                6 => { d.layers[0].x = -1 }
+                7 => { d.layers[0].visible = false }
+                8 => { d.layers[0].mask = .Some(move photobleed.engine.Mask.filled(17, 3, 5)) }
+                9 => { d.layers[0].blend = .Multiply }
+                10 => { d.layers[0].image = move photobleed.engine.Image.filled(16, 3, photobleed.engine.Rgba.white()) }
+                11 => { d.layers[0].clipped = true }
+                _ => { d.add_image("Ink", move photobleed.engine.Image.filled(1, 1, photobleed.engine.Rgba.black()), 2, 1) }
+            }
+            assert d.has_opaque_flat_layer() == (scenario < 2)
+            let expected = d.composite()
+            let encoded = encode_bytes(d, "png", 0)?
+            let flat = decode_bytes(encoded, "export.png")?
+            assert encoded[25] == (if scenario == 0 { 2u8 } else { 6u8 })
+            assert flat.doc.is_background(flat.doc.active) == (scenario == 0)
+            let result: view photobleed.engine.Image = flat.doc.layers[0].image
+            assert result.pixels.view_of() == expected.pixels.view_of()
+            if scenario != 0 {
+                let reference = write_raster(move expected, "png", 0)?
+                assert std.bytes.eq(encoded, reference)
+            }
+            if scenario == 2 { assert d.layers[0].image.get(16, 2).r == 177 && result.get(16, 2).r == 0 }
+        }
+    }
+}
+
+test "Direct PNG export checks quality before borrowing the document" {
+    provide { Codec } {
+        let d = photobleed.engine.Document.new_canvas(1, 1, photobleed.engine.Rgba.white())?
+        assert (try encode_bytes(d, "png", -1)).is_err()
+        assert (try encode_bytes(d, "png", 101)).is_err()
+        assert encode_bytes(d, "png", 100)?.len() > 0
+    }
+}

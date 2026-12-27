@@ -1,0 +1,273 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Layer masks past the canvas, and transforms of a selection. Expected boxes come from PhotoCraft 0.24.6.
+namespace photobleed.engine
+
+priv fn ink() -> Rgba { Rgba { r: 255, g: 0, b: 0, a: 255 } }
+
+priv fn still() -> Transform { Transform { scale_x: 1.0, scale_y: 1.0, degrees: 0.0, dx: 0.0, dy: 0.0 } }
+
+/// 60 x 40, a white background and a layer that is red all over.
+priv fn red_layer() -> Editor fails { EditError } {
+    let ed = Editor.new(move Document.with_background(60, 40, Rgba.white())?)
+    let _ = ed.add_layer("A")?
+    ed.fill(ink(), 1.0, BlendMode.Normal)?
+    ed
+}
+
+/// What of the active layer shows on the canvas.
+priv fn shown(ed: Editor) -> Rect {
+    let im = ed.doc.composite()
+    let box = Rect.new(0, 0, 0, 0)
+    for y in 0..im.height { for x in 0..im.width { if im.get(x, y) != Rgba.white() { box = box.union(Rect.new(x, y, 1, 1)) } } }
+    box
+}
+
+priv fn chosen(ed: Editor) -> Rect { if ed.doc.selection is .Some(m) { m.bounds() } else { Rect.new(0, 0, 0, 0) } }
+
+priv fn layer_mask(ed: Editor) -> Mask { if ed.doc.layers[1].mask is .Some(m) { m.duplicate() } else { Mask.filled(1, 1, 0) } }
+
+priv fn mask_selected(mut ed: Editor, r: Rect) fails { EditError } {
+    ed.select_rect(r, SelectOp.Replace)?
+    ed.add_mask(ed.doc.active)?
+    ed.deselect()?
+}
+
+test "a moved mask hides what it hid, also where its area was past the canvas" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    ed.move_layer(id, 0, 20)?
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    ed.move_layer(id, 0, -20)?
+    let im = ed.doc.composite()
+    assert im.get(50, 30) == Rgba.white()
+    assert im.get(10, 10) == ink()
+    assert im.get(50, 10) == Rgba.white()
+}
+
+test "a mask pushed off the canvas comes back" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    mask_selected(mut ed, Rect.new(30, 0, 30, 40))?
+    let before = ed.doc.composite()
+    assert shown(ed) == Rect.new(30, 0, 30, 40)
+    ed.move_layer(id, 40, 0)?
+    assert shown(ed).is_empty()
+    assert layer_mask(ed).spills()
+    ed.move_layer(id, -40, 0)?
+    assert ed.doc.composite().pixels == before.pixels
+    assert !layer_mask(ed).spills()
+    ed.move_layer(id, -100, 70)?
+    ed.move_layer(id, 100, -70)?
+    assert ed.doc.composite().pixels == before.pixels
+}
+
+test "an inverted mask shows past the canvas" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    ed.move_layer(id, -10, 0)?
+    ed.invert_mask(id)?
+    let m = layer_mask(ed)
+    assert m.outside == 255 && m.at(-5, 3) == 0 && m.at(-11, 3) == 255 && m.at(500, 3) == 255 && m.at(19, 3) == 0
+    assert shown(ed) == Rect.new(20, 0, 30, 40)
+}
+
+test "cropping and canvas size keep the mask past the edge" {
+    let ed = red_layer()?
+    mask_selected(mut ed, Rect.new(10, 5, 40, 30))?
+    let before = ed.doc.composite()
+    ed.resize_canvas(20, 10, 0.5, 0.5)?
+    assert shown(ed) == Rect.new(0, 0, 20, 10)
+    ed.resize_canvas(60, 40, 0.5, 0.5)?
+    assert layer_mask(ed).content() == Rect.new(10, 5, 40, 30)
+    ed.undo()?
+    ed.undo()?
+    assert ed.doc.composite().pixels == before.pixels
+    ed.crop(Rect.new(20, 10, 20, 10))?
+    assert layer_mask(ed).content() == Rect.new(-10, -5, 40, 30)
+}
+
+test "turning, mirroring and scaling the document carry the mask past the edge" {
+    let ed = red_layer()?
+    mask_selected(mut ed, Rect.new(0, 0, 20, 10))?
+    ed.move_layer(ed.doc.active, -10, 0)?
+    ed.rotate_canvas(1)?
+    assert layer_mask(ed).content() == Rect.new(30, -10, 10, 20)
+    ed.rotate_canvas(-1)?
+    ed.flip_canvas(true)?
+    assert layer_mask(ed).content() == Rect.new(50, 0, 20, 10)
+    ed.flip_canvas(true)?
+    ed.flip_canvas(false)?
+    assert layer_mask(ed).content() == Rect.new(-10, 30, 20, 10)
+    ed.flip_canvas(false)?
+    ed.resize_image(120, 80, Resample.Nearest)?
+    assert layer_mask(ed).content() == Rect.new(-20, 0, 40, 20)
+    assert layer_mask(ed).width == 120
+}
+
+test "applying a mask cuts the layer past the canvas too" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    ed.move_layer(id, -20, 0)?
+    ed.apply_mask(id)?
+    ed.move_layer(id, 20, 0)?
+    assert shown(ed) == Rect.new(0, 0, 30, 40)
+}
+
+test "showing and hiding all replace the mask and keep the selection" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    ed.move_layer(id, -20, 0)?
+    ed.select_rect(Rect.new(3, 4, 5, 6), SelectOp.Replace)?
+    ed.set_mask_enabled(id, false)?
+    let at = ed.history_position()
+    ed.set_mask_all(id, false)?
+    assert ed.history_position() == at + 1
+    assert shown(ed).is_empty()
+    assert layer_mask(ed).outside == 0 && !layer_mask(ed).spills()
+    ed.set_mask_all(id, true)?
+    assert layer_mask(ed).outside == 255 && layer_mask(ed).get(50, 9) == 255
+    assert chosen(ed) == Rect.new(3, 4, 5, 6)
+    ed.undo()?
+    ed.undo()?
+    assert layer_mask(ed).spills() && layer_mask(ed).outside == 0
+    assert !ed.doc.layers[1].mask_enabled
+}
+
+test "scaling with a selection changes the selected pixels only" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    let before = ed.doc.composite()
+    ed.select_rect(Rect.new(5, 5, 20, 20), SelectOp.Replace)?
+    for how in [Resample.Nearest, Resample.Bicubic] {
+        ed.transform_layer(id, Transform { scale_x: 0.5, scale_y: 0.5, ..still() }, how)?
+        assert chosen(ed) == Rect.new(10, 10, 10, 10)
+        let im = ed.doc.composite()
+        for y in 0..40 {
+            for x in 0..60 {
+                let hole = x >= 5 && x < 25 && y >= 5 && y < 25 && !(x >= 10 && x < 20 && y >= 10 && y < 20)
+                assert im.get(x.to_i32(), y.to_i32()) == if hole { Rgba.white() } else { ink() }
+            }
+        }
+        ed.undo()?
+        assert ed.doc.composite().pixels == before.pixels
+        assert chosen(ed) == Rect.new(5, 5, 20, 20)
+    }
+}
+
+test "mirroring with a selection turns about its middle" {
+    let ed = Editor.new(move Document.with_background(60, 40, Rgba.white())?)
+    let id = ed.add_layer("A")?
+    ed.select_rect(Rect.new(5, 5, 10, 10), SelectOp.Replace)?
+    ed.fill(ink(), 1.0, BlendMode.Normal)?
+    ed.select_rect(Rect.new(5, 5, 30, 20), SelectOp.Replace)?
+    ed.flip_layer(id, true)?
+    assert shown(ed) == Rect.new(25, 5, 10, 10)
+    assert chosen(ed) == Rect.new(5, 5, 30, 20)
+    ed.flip_layer(id, false)?
+    assert shown(ed) == Rect.new(25, 15, 10, 10)
+}
+
+test "turning with a selection turns the outline" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    ed.select_rect(Rect.new(5, 5, 20, 10), SelectOp.Replace)?
+    ed.transform_layer(id, Transform { degrees: 90.0, ..still() }, Resample.Bilinear)?
+    assert chosen(ed) == Rect.new(10, 0, 10, 20)
+    assert ed.doc.composite().get(6, 10) == Rgba.white()
+    ed.undo()?
+    ed.transform_layer(id, Transform { degrees: 30.0, ..still() }, Resample.Bilinear)?
+    let im = ed.doc.composite()
+    assert im.get(15, 10) == ink() && im.get(50, 30) == ink() && im.get(6, 13) != ink()
+}
+
+test "selected pixels that leave the canvas survive" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    let before = ed.doc.composite()
+    ed.select_rect(Rect.new(5, 5, 20, 20), SelectOp.Replace)?
+    ed.transform_layer(id, Transform { dx: 60.0, ..still() }, Resample.Bicubic)?
+    assert ed.doc.selection is .None
+    assert ed.doc.layers[1].bounds() == Rect.new(0, 0, 85, 40)
+    ed.move_layer(id, -60, 0)?
+    assert ed.doc.composite().get(10, 10) == ink()
+    ed.undo()?
+    ed.undo()?
+    ed.move_selection_pixels(-15, 0)?
+    assert ed.doc.layers[1].bounds() == Rect.new(-10, 0, 70, 40)
+    assert ed.doc.layers[1].image.get(2, 10) == ink()
+    ed.undo()?
+    assert ed.doc.composite().pixels == before.pixels
+}
+
+test "a half selected pixel is shared out" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    ed.select_rect(Rect.new(20, 10, 20, 20), SelectOp.Replace)?
+    ed.feather_selection(3.0)?
+    let k = if ed.doc.selection is .Some(m) { m.get(20, 20) } else { 0 }
+    assert k > 0 && k < 255
+    ed.transform_layer(id, Transform { dy: 100.0, ..still() }, Resample.Nearest)?
+    assert ed.doc.layers[1].image.get(20, 20).a == 255 - k
+    assert ed.doc.layers[1].image.get(20, 120).a == k
+}
+
+test "the selected part of the mask goes along" {
+    let ed = red_layer()?
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    ed.select_rect(Rect.new(5, 5, 20, 20), SelectOp.Replace)?
+    ed.transform_layer(ed.doc.active, Transform { dx: 30.0, ..still() }, Resample.Bicubic)?
+    let im = ed.doc.composite()
+    let n: u64 = 0
+    for y in 0..40 { for x in 0..60 { if im.get(x.to_i32(), y.to_i32()) == ink() { n = n + 1 } } }
+    assert n == 1200
+    assert shown(ed) == Rect.new(0, 0, 55, 40)
+    assert im.get(10, 10) == Rgba.white() && im.get(40, 10) == ink()
+}
+
+test "a mask is scaled with its layer" {
+    let ed = red_layer()?
+    mask_selected(mut ed, Rect.new(10, 10, 20, 20))?
+    ed.transform_layer(ed.doc.active, Transform { scale_x: 0.5, scale_y: 0.5, ..still() }, Resample.Nearest)?
+    assert shown(ed) == Rect.new(20, 15, 10, 10)
+    ed.undo()?
+    ed.transform_layer(ed.doc.active, Transform { dx: 50.0, ..still() }, Resample.Nearest)?
+    assert shown(ed).is_empty()
+    ed.transform_layer(ed.doc.active, Transform { dx: -50.0, ..still() }, Resample.Nearest)?
+    assert shown(ed) == Rect.new(10, 10, 20, 20)
+}
+
+test "a selection beside the layer transforms nothing" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    ed.move_layer(id, 30, 0)?
+    ed.select_rect(Rect.new(0, 0, 10, 10), SelectOp.Replace)?
+    let at = ed.history_position()
+    let refused = false
+    ed.transform_layer(id, Transform { dx: 5.0, ..still() }, Resample.Nearest) catch { EditError.BadArgument => { refused = true }, e => fail e }
+    assert refused && ed.history_position() == at
+}
+
+test "a mask that would span too much refuses the move and changes nothing" {
+    let ed = red_layer()?
+    let id = ed.doc.active
+    mask_selected(mut ed, Rect.new(0, 0, 30, 40))?
+    let at = ed.history_position()
+    // Painted here and then again 40000 pixels away.
+    ed.move_layer(id, 40000, 0)?
+    ed.stroke(Brush { size: 9.0, color: Rgba.white(), target_mask: true, ..Brush.default() }, [StrokePoint { x: 30.0, y: 20.0, pressure: 1.0 }])?
+    let refused = false
+    ed.move_layer(id, 100, 0) catch { EditError.BadSize => { refused = true }, e => fail e }
+    assert refused && ed.history_position() == at + 2
+    assert ed.doc.layers[1].x == 40000 && layer_mask(ed).at(40010, 5) == 255
+}
+
+test "a beyond that does not fit its rectangle is dropped on opening" {
+    let d = Document.with_background(8, 8, Rgba.white())?
+    d.layers[0].mask = .Some(Mask { width: 8, height: 8, data: Vec.filled<u8>(64, 255), outside: 7, beyond: .Some(MaskPart { rect: Rect.new(9, 9, 5, 5), data: [1, 2] }) })
+    let ed = Editor.new(move d)
+    if ed.doc.layers[0].mask is .Some(m) { assert !m.spills() && m.at(9, 9) == 7 } else { assert false }
+}

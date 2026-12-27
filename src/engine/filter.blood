@@ -1,0 +1,396 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/algo/src/sharpen.rs,
+// crates/algo/src/noise.rs, crates/algo/src/stylize.rs, crates/algo/src/blur.rs, crates/algo/src/separable.rs.
+// Filters and adjustments on the pixels of the active layer.
+namespace photobleed.engine
+
+/// How far a filter reads outside the pixel it writes.
+fn Filter.reach(f: Filter) -> i32 {
+    match f {
+        .GaussianBlur { radius } => (3.0 * radius).ceil().to_i32() + 3,
+        .BoxBlur { radius } => radius,
+        .UnsharpMask { radius, .. } => sharpen_reach(radius),
+        .Sharpen => 9,
+        .SmartSharpen { radius, .. } => sharpen_reach(radius),
+        .HighPass { radius } => (3.0 * radius).ceil().to_i32() + 9,
+        .AddNoise { .. } => 0,
+        .Median { radius } => radius,
+        .Mosaic { cell } => cell,
+        .FindEdges => 1,
+        .Emboss { height, .. } => height.max(1.0).ceil().to_i32(),
+    }
+}
+
+priv fn sharpen_reach(radius: f32) -> i32 { (3.0 * radius).ceil().to_i32() + 9 }
+
+/// Only blurs write outside the layer's own pixels.
+priv fn Filter.spreads(f: Filter) -> bool {
+    match f {
+        .GaussianBlur { .. } => true,
+        .BoxBlur { .. } => true,
+        .Median { .. } => true,
+        .Mosaic { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+
+priv fn Filter.is_valid(f: Filter) -> bool {
+    match f {
+        .GaussianBlur { radius } => within(radius, 0.0, 1000.0),
+        .BoxBlur { radius } => radius >= 0 && radius <= 2000,
+        .UnsharpMask { amount, radius, threshold } => within(amount, 0.0, 1000.0) && within(radius, 0.0, 1000.0) && threshold >= 0 && threshold <= 255,
+        .Sharpen => true,
+        .SmartSharpen { amount, radius, reduce_noise } => within(amount, 0.0, 1000.0) && within(radius, 0.0, 1000.0) && within(reduce_noise, 0.0, 100.0),
+        .HighPass { radius } => within(radius, 0.0, 1000.0),
+        .AddNoise { amount, .. } => within(amount, 0.0, 1000.0),
+        .Median { radius } => radius >= 0 && radius <= 500,
+        .Mosaic { cell } => cell >= 1 && cell <= 10000,
+        .FindEdges => true,
+        .Emboss { angle, height, amount } => within(angle, -3600.0, 3600.0) && within(height, 0.0, 1000.0) && within(amount, 0.0, 1000.0),
+    }
+}
+
+/// Applies the filter to `buf`, the straight pixels of the document area `r`, whose edges repeat.
+priv fn run_filter(f: Filter, mut buf: Vec<Px>, r: Rect) {
+    match f {
+        .GaussianBlur { radius } => {
+            premultiply(mut buf)
+            if radius > 4.0 { box_passes(mut buf, r.w, r.h, boxes_for_gauss(radius)) } else { convolve(mut buf, r.w, r.h, gaussian_blur_kernel(radius)) }
+            unpremultiply(mut buf)
+        },
+        .BoxBlur { radius } => {
+            premultiply(mut buf)
+            box_pass(mut buf, r.w, r.h, radius)
+            unpremultiply(mut buf)
+        },
+        .UnsharpMask { amount, radius, threshold } => unsharp(mut buf, r, amount / 100.0, radius, threshold.to_f32() / 255.0),
+        .Sharpen => unsharp(mut buf, r, 0.6, 0.5, 0.0),
+        .SmartSharpen { amount, radius, reduce_noise } => {
+            let k = amount / 100.0
+            let calm = reduce_noise / 100.0
+            against_blur(mut buf, r, radius, |o: f32, b: f32| -> f32 {
+                let d = o - b
+                // Differences as small as noise are held back.
+                o + k * d * (1.0 - calm * (-(d.abs() * 40.0)).exp())
+            })
+        },
+        .HighPass { radius } => against_blur(mut buf, r, radius, |o: f32, b: f32| -> f32 { 0.5 + (o - b) }),
+        .AddNoise { amount, gaussian, monochrome, seed } => add_noise(mut buf, r, amount / 100.0, gaussian, monochrome, seed),
+        .Median { radius } => median(mut buf, r.w, r.h, radius),
+        .Mosaic { cell } => mosaic(mut buf, r, cell),
+        .FindEdges => find_edges(mut buf, r.w, r.h),
+        .Emboss { angle, height, amount } => emboss(mut buf, r.w, r.h, angle, height, amount / 100.0),
+    }
+}
+
+priv fn unsharp(mut buf: Vec<Px>, r: Rect, amount: f32, radius: f32, threshold: f32) {
+    against_blur(mut buf, r, radius, |o: f32, b: f32| -> f32 {
+        let d = o - b
+        if d.abs() + 0.000001 >= threshold { o + amount * d } else { o }
+    })
+}
+
+/// Each colour channel becomes f(original, blurred); alpha stays.
+priv fn against_blur(mut buf: Vec<Px>, r: Rect, radius: f32, f: |f32, f32| -> f32 from {}) {
+    let soft = buf.slice(0, buf.len())
+    premultiply(mut soft)
+    if radius >= 64.0 { box_passes(mut soft, r.w, r.h, boxes_for_gauss(radius)) } else { convolve(mut soft, r.w, r.h, measured_kernel(radius)) }
+    for i in 0..buf.len() {
+        let o = buf[i]
+        if o.a <= 0.0 { continue }
+        let b = straight(soft[i])
+        buf[i] = Px { r: f(o.r, b.r), g: f(o.g, b.g), b: f(o.b, b.b), a: o.a }
+    }
+}
+
+/// 0 up to but not including 1, fixed for a pixel, channel and seed.
+@overflow(wrap)
+priv fn hash01(x: i32, y: i32, c: u32, seed: u32) -> f32 {
+    let h = (x.to_u32() * 0x8da6b343) ^ (y.to_u32() * 0xd8163841) ^ (c * 0xcb1ab31f) ^ (seed * 0x9e3779b9)
+    h = h ^ (h >> 16)
+    h = h * 0x7feb352d
+    h = h ^ (h >> 15)
+    h = h * 0x846ca68b
+    h = h ^ (h >> 16)
+    (h >> 8).to_f32() / 16777216.0
+}
+
+/// Uniform noise spreads over ±amount; Gaussian noise has the standard deviation `amount`.
+priv fn noise_at(x: i32, y: i32, c: u32, seed: u32, amount: f32, gaussian: bool) -> f32 {
+    if !gaussian { return (hash01(x, y, c, seed) - 0.5) * 2.0 * amount }
+    let u1 = hash01(x, y, c * 2 + 101, seed).max(0.0000001)
+    let u2 = hash01(x, y, c * 2 + 102, seed)
+    (-2.0 * u1.ln()).sqrt() * std.f32.cos(6.2831855 * u2) * amount
+}
+
+priv fn add_noise(mut buf: Vec<Px>, r: Rect, amount: f32, gaussian: bool, mono: bool, seed: u32) {
+    let i: u64 = 0
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let p = buf[i]
+            if p.a > 0.0 {
+                let n0 = noise_at(x, y, 0, seed, amount, gaussian)
+                let n1 = if mono { n0 } else { noise_at(x, y, 1, seed, amount, gaussian) }
+                let n2 = if mono { n0 } else { noise_at(x, y, 2, seed, amount, gaussian) }
+                buf[i] = Px { r: p.r + n0, g: p.g + n1, b: p.b + n2, a: p.a }
+            }
+            i = i + 1
+        }
+    }
+}
+
+/// Sample counts by level, with the level that holds the middle sample.
+priv struct Histogram { bins: Vec<i32>, level: u64, below: i32 }
+
+fn Histogram.add(mut h: Histogram, v: u8, n: i32) {
+    h.bins[v.to_u64()] = h.bins[v.to_u64()] + n
+    if v.to_u64() < h.level { h.below = h.below + n }
+}
+
+/// The sample with `middle` samples before it.
+fn Histogram.median(mut h: Histogram, middle: i32) -> u8 {
+    while h.below > middle {
+        h.level = h.level - 1
+        h.below = h.below - h.bins[h.level]
+    }
+    while h.below + h.bins[h.level] <= middle {
+        h.below = h.below + h.bins[h.level]
+        h.level = h.level + 1
+    }
+    h.level.to_u8()
+}
+
+/// Median over a disc, each channel and alpha on its own.
+priv fn median(mut buf: Vec<Px>, w: i32, h: i32, radius: i32) {
+    if radius <= 0 { return }
+    let from: Vec<Rgba> = [p.to_rgba() for p in buf]
+    let half: Vec<i32> = []
+    let count: i32 = 0
+    for dy in -radius..radius + 1 {
+        let limit = radius * radius + radius - dy * dy
+        let k: i32 = 0
+        while (k + 1) * (k + 1) <= limit { k = k + 1 }
+        half.push(k)
+        count = count + 2 * k + 1
+    }
+    let middle = count / 2
+    for y in 0..h {
+        let hs: Vec<Histogram> = [Histogram { bins: Vec.filled<i32>(256, 0), level: 0, below: 0 } for _ in 0i32..4]
+        for x in 0..w {
+            for dy in -radius..radius + 1 {
+                let k = half[(dy + radius).to_u64()]
+                let row = std.num.clamp(y + dy, 0, h - 1).to_u64() * w.to_u64()
+                if x == 0 {
+                    for dx in -k..k + 1 { count_px(mut hs, from[row + std.num.clamp(dx, 0, w - 1).to_u64()], 1) }
+                } else {
+                    count_px(mut hs, from[row + std.num.min(x + k, w - 1).to_u64()], 1)
+                    count_px(mut hs, from[row + std.num.max(x - k - 1, 0).to_u64()], -1)
+                }
+            }
+            let c = Rgba { r: hs[0].median(middle), g: hs[1].median(middle), b: hs[2].median(middle), a: hs[3].median(middle) }
+            buf[y.to_u64() * w.to_u64() + x.to_u64()] = Px.from_rgba(c)
+        }
+    }
+}
+
+priv fn count_px(mut hs: Vec<Histogram>, c: Rgba, n: i32) {
+    hs[0].add(c.r, n)
+    hs[1].add(c.g, n)
+    hs[2].add(c.b, n)
+    hs[3].add(c.a, n)
+}
+
+/// Start of the cell holding `v`, counted from the canvas origin.
+priv fn cell_start(v: i32, cell: i32) -> i32 {
+    let k = v % cell
+    if k < 0 { v - k - cell } else { v - k }
+}
+
+/// Every cell becomes its premultiplied mean.
+priv fn mosaic(mut buf: Vec<Px>, r: Rect, cell: i32) {
+    premultiply(mut buf)
+    let cy = cell_start(r.y, cell)
+    while cy < r.y + r.h {
+        let cx = cell_start(r.x, cell)
+        while cx < r.x + r.w {
+            let part = Rect.new(cx, cy, cell, cell).intersect(r)
+            let sum = Px.clear()
+            for y in part.y..part.y + part.h {
+                let i = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
+                for _ in 0..part.w {
+                    sum = add_px(sum, buf[i], 1.0)
+                    i = i + 1
+                }
+            }
+            let mean = straight(add_px(Px.clear(), sum, 1.0 / (part.w * part.h).to_f32()))
+            for y in part.y..part.y + part.h {
+                let i = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
+                for _ in 0..part.w {
+                    buf[i] = mean
+                    i = i + 1
+                }
+            }
+            cx = cx + cell
+        }
+        cy = cy + cell
+    }
+}
+
+/// The pixel at (x, y), the nearest one outside the area.
+priv fn px_at(buf: Vec<Px>, w: i32, h: i32, x: i32, y: i32) -> Px {
+    buf[std.num.clamp(y, 0, h - 1).to_u64() * w.to_u64() + std.num.clamp(x, 0, w - 1).to_u64()]
+}
+
+priv fn sobel(tl: f32, t: f32, tr: f32, l: f32, r: f32, bl: f32, b: f32, br: f32) -> f32 {
+    let gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl)
+    let gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr)
+    1.0 - (gx * gx + gy * gy).sqrt().clamp(0.0, 1.0)
+}
+
+/// Dark edges on white, per channel.
+priv fn find_edges(mut buf: Vec<Px>, w: i32, h: i32) {
+    let from = buf.slice(0, buf.len())
+    let i: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let tl = px_at(from, w, h, x - 1, y - 1)
+            let t = px_at(from, w, h, x, y - 1)
+            let tr = px_at(from, w, h, x + 1, y - 1)
+            let l = px_at(from, w, h, x - 1, y)
+            let r = px_at(from, w, h, x + 1, y)
+            let bl = px_at(from, w, h, x - 1, y + 1)
+            let b = px_at(from, w, h, x, y + 1)
+            let br = px_at(from, w, h, x + 1, y + 1)
+            buf[i] = Px {
+                r: sobel(tl.r, t.r, tr.r, l.r, r.r, bl.r, b.r, br.r),
+                g: sobel(tl.g, t.g, tr.g, l.g, r.g, bl.g, b.g, br.g),
+                b: sobel(tl.b, t.b, tr.b, l.b, r.b, bl.b, b.b, br.b),
+                a: buf[i].a,
+            }
+            i = i + 1
+        }
+    }
+}
+
+priv fn luma(p: Px) -> f32 { 0.299 * p.r + 0.587 * p.g + 0.114 * p.b }
+
+/// Grey relief from the luminance difference along the light's direction.
+priv fn emboss(mut buf: Vec<Px>, w: i32, h: i32, angle: f32, height: f32, k: f32) {
+    let from = buf.slice(0, buf.len())
+    let turn = angle.to_f64() * 0.017453292519943295
+    let far = height.max(1.0).to_f64()
+    let dx = (std.f64.cos(turn) * far).round().to_i32()
+    let dy = (-std.f64.sin(turn) * far).round().to_i32()
+    let i: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let v = (0.5 + k * (luma(px_at(from, w, h, x + dx, y + dy)) - luma(px_at(from, w, h, x - dx, y - dy)))).clamp(0.0, 1.0)
+            buf[i] = Px { r: v, g: v, b: v, a: buf[i].a }
+            i = i + 1
+        }
+    }
+}
+
+/// The document area `r` of the layer, transparent where the layer has no pixels.
+priv fn layer_pixels(l: Layer, r: Rect) -> Vec<Px> {
+    let buf = clear_pixels(r)
+    let part = r.intersect(l.bounds())
+    for y in part.y..part.y + part.h {
+        let from = ((y - l.y).to_u64() * l.image.width.to_u64() + (part.x - l.x).to_u64()) * 4
+        let at = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
+        for _ in 0..part.w {
+            buf[at] = Px { r: unit(l.image.pixels[from]), g: unit(l.image.pixels[from + 1]), b: unit(l.image.pixels[from + 2]), a: unit(l.image.pixels[from + 3]) }
+            from = from + 4
+            at = at + 1
+        }
+    }
+    buf
+}
+
+fn Px.clamped(p: Px) -> Px { Px { r: p.r.clamp(0.0, 1.0), g: p.g.clamp(0.0, 1.0), b: p.b.clamp(0.0, 1.0), a: p.a.clamp(0.0, 1.0) } }
+
+/// Applies the filter to the active layer, within the selection.
+pub fn Editor.filter(mut ed: Editor, f: Filter) fails { EditError } {
+    let i = ed.pixel_target()?
+    if !f.is_valid() { fail EditError.BadArgument }
+    let bounds = ed.doc.layers[i].bounds()
+    let content = ed.doc.layers[i].image.content_bounds()
+    if content.is_empty() { return }
+    let shown = Rect.new(content.x + bounds.x, content.y + bounds.y, content.w, content.h)
+    let extent = ed.doc.rect().union(shown)
+    let reach = f.reach()
+    let out = if f.spreads() { grown(shown, reach).intersect(extent) } else { shown }
+    if ed.doc.selection is .Some(m) { out = out.intersect(m.bounds()) }
+    if out.is_empty() { return }
+    ed.check_room(i, out)?
+    if ed.doc.selection is .None && f is .GaussianBlur { radius } {
+        if radius <= 4.0 { return ed.convolve_layer(i, f, out, extent, gaussian_blur_kernel(radius)) }
+    }
+    let from = layer_shell(ed.doc.layers[i])
+    from.image = ed.doc.layers[i].image.duplicate()
+    ed.begin(f.name())
+    if !ed.grow_layer(i, out) { ed.save_image(i) }
+    // Bands keep the float copy small on big images. Each reads what its filter reaches.
+    let rows = std.num.max(2 * reach, FILTER_ROWS)
+    let y = out.y
+    while y < out.y + out.h {
+        let band = Rect.new(out.x, y, out.w, std.num.min(rows, out.y + out.h - y))
+        let work = grown(band, reach).intersect(extent)
+        let buf = layer_pixels(from, work)
+        run_filter(f, mut buf, work)
+        ed.put_filtered(i, buf, work, band)
+        y = y + rows
+    }
+    ed.commit()
+}
+
+/// The layer's image grown to cover `out`, whose pixels need no values yet, with its place.
+fn Editor.room_for(ed: Editor, i: u64, out: Rect) -> (Image, Rect) {
+    let b = ed.doc.layers[i].bounds()
+    let u = b.union(out)
+    let part = Rect.new(u.x - b.x, u.y - b.y, u.w, u.h)
+    (if u == out { Image.new(u.w, u.h) } else { ed.doc.layers[i].image.cropped(part) }, u)
+}
+
+fn Editor.put_filtered_image(mut ed: Editor, i: u64, move im: Image, at: Rect) {
+    ed.swap_image(i, move im)
+    ed.doc.layers[i].x = at.x
+    ed.doc.layers[i].y = at.y
+    ed.commit()
+}
+
+/// Blurs the pixels under `out` of the whole layer, whose edges repeat at those of `extent`.
+fn Editor.convolve_layer(mut ed: Editor, i: u64, f: Filter, out: Rect, extent: Rect, kernel: Vec<f32>) {
+    let (im, at) = ed.room_for(i, out)
+    let l: view Layer = ed.doc.layers[i]
+    convolve_area(l.image, l.x, l.y, grown(out, f.reach()).intersect(extent), out, kernel, mut im, at.x, at.y)
+    ed.begin(f.name())
+    ed.put_filtered_image(i, move im, at)
+}
+
+/// Writes the part `out` of `buf`, the pixels of `work`, within the selection.
+fn Editor.put_filtered(mut ed: Editor, i: u64, buf: Vec<Px>, work: Rect, out: Rect) {
+    let ox = ed.doc.layers[i].x
+    let oy = ed.doc.layers[i].y
+    for y in out.y..out.y + out.h {
+        let k = (y - work.y).to_u64() * work.w.to_u64() + (out.x - work.x).to_u64()
+        for x in out.x..out.x + out.w {
+            let p = buf[k].clamped()
+            k = k + 1
+            if ed.doc.selection is .Some(m) {
+                let c = m.get(x, y)
+                if c == 0 { continue }
+                if c < 255 { p = mix_px(Px.from_rgba(ed.doc.layers[i].image.get(x - ox, y - oy)), p, unit(c)) }
+            }
+            ed.doc.layers[i].image.set(x - ox, y - oy, p.to_rgba())
+        }
+    }
+}
+
+priv fn grown(r: Rect, n: i32) -> Rect { Rect.new(coord(r.x) - n, coord(r.y) - n, coord(r.w) + 2 * n, coord(r.h) + 2 * n) }
+
+/// Rows filtered at a time, or twice the filter's reach when that is more.
+priv const FILTER_ROWS: i32 = 512

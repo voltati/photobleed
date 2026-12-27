@@ -1,0 +1,104 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.cli
+
+priv fn method(s: str) -> photobleed.engine.Resample fails { Problem } {
+    match s {
+        "nearest" => .Nearest
+        "bilinear" => .Bilinear
+        "lanczos" => .Lanczos3
+        "automatic" | "bicubic" | "bicubicSmoother" | "bicubicSharper" | "bicubicAutomatic" => .Bicubic
+        _ => fail .Invalid("Unknown interpolation method.")
+    }
+}
+
+fn resize_dimensions(doc: photobleed.engine.Document, p: std.json.Value) -> (i32, i32) fails { Problem } {
+    if string(p, "resample", "bicubic")? == "none" { return (doc.width, doc.height) }
+    let w = doc.width.to_f32()
+    let h = doc.height.to_f32()
+    let scale = number(p, "percent", 100.0, 0.001, 100000.0)? / 100.0
+    if !has(p, "percent") {
+        if has(p, "width") { scale = number(p, "width", w, 1.0, 30000.0)? / w }
+        else if has(p, "height") { scale = number(p, "height", h, 1.0, 30000.0)? / h }
+    }
+    let width = number(p, "width", w * scale, 1.0, 30000.0)?.round().max(1.0).to_i32()
+    let height = number(p, "height", h * scale, 1.0, 30000.0)?.round().max(1.0).to_i32()
+    (width, height)
+}
+
+priv fn resize(mut ed: photobleed.engine.Editor, p: std.json.Value) fails { Problem, photobleed.engine.EditError } {
+    let kind = string(p, "resample", "bicubic")?
+    let dpi = number(p, "resolution", ed.doc.dpi, 1.0, 30000.0)?
+    if kind != "none" {
+        let (width, height) = resize_dimensions(ed.doc, p)?
+        ed.resize_image(width, height, method(kind)?)?
+    }
+    if ed.doc.dpi != dpi { ed.set_resolution(dpi)? }
+}
+
+priv fn anchor(s: str) -> (f32, f32) fails { Problem } {
+    match s {
+        "topLeft" => (0.0, 0.0), "top" => (0.5, 0.0), "topRight" => (1.0, 0.0)
+        "left" => (0.0, 0.5), "center" => (0.5, 0.5), "right" => (1.0, 0.5)
+        "bottomLeft" => (0.0, 1.0), "bottom" => (0.5, 1.0), "bottomRight" => (1.0, 1.0)
+        _ => fail .Invalid("Invalid anchor.")
+    }
+}
+
+// PhotoCraft engine-core/src/cmd/image_cmds.rs rounds all four crop fields
+// before validating the dimensions. Keep f64 precision at half-pixel edges.
+priv fn crop_pixel(p: std.json.Value, key: str) -> i32 fails { Problem } {
+    let v = p.get_view(key) ?? fail .Invalid("Missing $key.")
+    let n = (v.as_f64() ?? fail .Invalid("Expected a number for $key.")).round()
+    if !(n >= -1000000.0 && n <= 1000000.0) { fail .Invalid("Crop $key is out of range.") }
+    n.to_i32()
+}
+
+// The serve canvas budget and the editor must use the same rectangle.
+fn rectangle(p: std.json.Value) -> photobleed.engine.Rect fails { Problem } {
+    let w = crop_pixel(p, "width")?
+    let h = crop_pixel(p, "height")?
+    if w <= 0 || h <= 0 { fail .Invalid("Width and height must be positive after rounding.") }
+    photobleed.engine.Rect.new(crop_pixel(p, "x")?, crop_pixel(p, "y")?, w, h)
+}
+
+fn transform(mut ed: photobleed.engine.Editor, id: str, target: u64, p: std.json.Value)
+    fails { Problem, photobleed.engine.EditError } {
+    match id {
+        "image.imageSize" => resize(mut ed, p)?
+        "image.canvasSize" => {
+            let relative = boolean(p, "relative", false)?
+            let w = if relative { ed.doc.width } else { 0 }
+            let h = if relative { ed.doc.height } else { 0 }
+            let x = integer(p, "width", ed.doc.width - w, -30000, 30000)? + w
+            let y = integer(p, "height", ed.doc.height - h, -30000, 30000)? + h
+            let (ax, ay) = anchor(string(p, "anchor", "center")?)?
+            ed.resize_canvas(x, y, ax, ay)?
+        }
+        "image.crop" => {
+            if p.len() == 0 { ed.crop_to_selection()? } else { ed.crop(rectangle(p)?)? }
+        }
+        "image.imageRotation.180" => ed.rotate_canvas(2)?
+        "image.imageRotation.90cw" => ed.rotate_canvas(1)?
+        "image.imageRotation.90ccw" => ed.rotate_canvas(3)?
+        "image.imageRotation.flipCanvasHorizontal" => ed.flip_canvas(true)?
+        "image.imageRotation.flipCanvasVertical" => ed.flip_canvas(false)?
+        "edit.transform.flipHorizontal" => ed.flip_layer(target, true)?
+        "edit.transform.flipVertical" => ed.flip_layer(target, false)?
+        "edit.transform.rotate180" | "edit.transform.rotate90Cw" | "edit.transform.rotate90Ccw" => {
+            let turn: f32 = if id == "edit.transform.rotate180" { 180.0 } else if id == "edit.transform.rotate90Cw" { 90.0 } else { -90.0 }
+            let t = photobleed.engine.Transform { scale_x: 1.0, scale_y: 1.0, degrees: turn, dx: 0.0, dy: 0.0 }
+            ed.transform_layer(target, t, .Nearest)?
+        }
+        "edit.transform" => {
+            let t = photobleed.engine.Transform {
+                scale_x: number(p, "scaleX", 100.0, -100000.0, 100000.0)? / 100.0,
+                scale_y: number(p, "scaleY", 100.0, -100000.0, 100000.0)? / 100.0,
+                degrees: number(p, "rotate", 0.0, -36000.0, 36000.0)?,
+                dx: number(p, "dx", 0.0, -100000.0, 100000.0)?, dy: number(p, "dy", 0.0, -100000.0, 100000.0)?
+            }
+            ed.transform_layer(target, t, method(string(p, "interpolation", "bicubic")?)?)?
+        }
+        _ => fail Problem.Invalid("Unknown command $id.")
+    }
+}

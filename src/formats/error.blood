@@ -1,0 +1,29 @@
+namespace photobleed.formats
+
+@derive(Show)
+pub enum Error {
+    Read, Write, Corrupt, Size, Unsupported(str), Encode, Format, Project(str)
+}
+
+pub fn describe(err: Error) -> str {
+    match err {
+        .Read => "Cannot read this file. Check its location, permissions and size."
+        .Write => "Could not save this file. Check the destination and free space."
+        .Corrupt => "The file is damaged or incomplete."
+        .Size => "Image dimensions or layer data exceed the safe editing limit."
+        .Unsupported(why) => "Unsupported content: $why"
+        .Encode => "Image encoding failed."
+        .Format => "Choose PSD, ORA, .pcraft, .pbleed, PNG, JPEG or WebP."
+        .Project(why) => why.clone()
+    }
+}
+
+const BYTE_LIMIT: u64 = 2147483648
+
+fn check_size(w: i32, h: i32) fails { Error } {
+    if !photobleed.engine.valid_size(w, h) { fail .Size }
+}
+
+fn tag(data: [u8], at: u64, expected: [u8]) -> bool {
+    at <= data.len() && expected.len() <= data.len() - at && std.bytes.cmp(data[at..at + expected.len()], expected) == .Equal
+}

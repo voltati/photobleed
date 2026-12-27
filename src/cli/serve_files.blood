@@ -1,0 +1,95 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft 0766dece, crates/automation/src/{headless,files}.rs.
+namespace photobleed.cli
+
+// The caller grants a directory at startup. Keep that descriptor until EOF.
+// A request can name only one child, never a path that needs a directory walk.
+linear struct ServeRoots { read: Option<std.os.Fd>, write: Option<std.os.Fd> }
+
+fn serve_root(path: str) -> Option<std.os.Fd> needs { std.os.Libc } fails { Problem } {
+    if path == "" { return .None }
+    if !std.os.linux() { fail .Usage("Automation directories require Linux.") }
+    let flags = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow()
+    let dir = std.os.open(path, flags, 0) ?? fail .Usage("Cannot open the automation directory.")
+    .Some(move dir)
+}
+
+fn serve_release(move root: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move root {
+        .Some(fd) => std.os.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+fn ServeRoots.close(move roots: ServeRoots) needs { std.os.Libc } {
+    let ServeRoots { read, write } = move roots
+    serve_release(move read)
+    serve_release(move write)
+}
+
+fn serve_roots(args: [str]) -> ServeRoots needs { std.os.Libc } fails { Problem } {
+    let read = ""
+    let write = ""
+    let i = 1u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--no-gpu" { continue }
+        if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") {
+            fail .Usage("Expected serve [--automation-read-root DIR] [--automation-write-root DIR].")
+        }
+        if flag == "--automation-read-root" && read == "" { read = args[i].clone() }
+        else if flag == "--automation-write-root" && write == "" { write = args[i].clone() }
+        else { fail .Usage("Unknown or repeated serve option $flag.") }
+        i += 1
+    }
+    let input = serve_root(read)?
+    let output = try { serve_root(write)? } catch {
+        err => { serve_release(move input); fail err }
+    }
+    ServeRoots { read: move input, write: move output }
+}
+
+fn serve_name(p: std.json.Value) -> str fails { Problem } {
+    let name = string(p, "path", "")?
+    if name == "" || name == "." || name == ".." || name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\x00") {
+        fail .Invalid("Pass a filename directly inside the granted directory.")
+    }
+    name
+}
+
+const SERVE_FILE_BYTES: u64 = 134217728
+
+fn serve_read(roots: ServeRoots, name: str) -> Vec<u8> needs { std.os.Libc } fails { Problem } {
+    let .Some(dir) = roots.read else { fail .Invalid("No automation read root was granted.") }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let fd = std.os.openat(dir, name, flags, 0) ?? fail .Invalid("Cannot open the requested file.")
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat() ?? fail .Invalid("Cannot inspect the requested file.")
+    if (std.sys.stat_mode(st) & 0xf000) != 0x8000 || std.sys.stat_nlink(st) != 1 {
+        fail .Invalid("Expected a regular file with one link.")
+    }
+    let size = std.sys.stat_size(st)
+    if size <= 0 || size.to_u64() > SERVE_FILE_BYTES { fail .Invalid("Expected a nonempty file of at most 128 MiB.") }
+    let data = Vec.filled(size.to_u64(), 0u8)
+    let at = 0u64
+    while at < data.len() {
+        let count = fd.read(mut data.slice_mut(at, data.len())) ?? fail .Invalid("Cannot read the requested file.")
+        if count == 0 { fail .Invalid("Input file was truncated.") }
+        at += count
+    }
+    data
+}
+
+fn serve_write(roots: ServeRoots, name: str, data: [u8]) needs { std.os.Libc } fails { Problem } {
+    let .Some(dir) = roots.write else { fail .Invalid("No automation write root was granted.") }
+    if data.len() > SERVE_FILE_BYTES { fail .Invalid("Output exceeds 128 MiB.") }
+    // Exclusive creation in the same syscall as resolution. Never truncate
+    // or unlink a pre-existing directory entry, even on a failed write.
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = std.os.openat(dir, name, flags, 384) ?? fail .Invalid("Cannot create output. Choose a new filename.")
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, data) ?? fail .Invalid("Write failed. The new file may be incomplete.")
+    std.os.sync(fd) ?? fail .Invalid("Sync failed. The new file may be incomplete.")
+}

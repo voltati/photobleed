@@ -1,0 +1,456 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/paint/src/lib.rs,
+// crates/paint/src/render.rs, crates/paint/src/dynamics.rs, crates/algo/src/paint.rs.
+// Brush strokes, erasing, fills, the paint bucket and gradients.
+namespace photobleed.engine
+
+@derive(Copy, Eq, Show)
+pub struct Brush {
+    /// Diameter in pixels, 1 to 5000.
+    pub size: f32,
+    /// 0 to 1
+    pub hardness: f32,
+    pub opacity: f32,
+    pub flow: f32,
+    /// Distance between dabs as a share of the diameter.
+    pub spacing: f32,
+    pub color: Rgba,
+    pub mode: BlendMode,
+    pub erase: bool,
+    /// Paints the layer's mask instead: with the colour's luminosity, or black when erasing.
+    pub target_mask: bool,
+}
+
+/// Pressure 0 to 1 scales the diameter.
+@derive(Copy, Eq, Show)
+pub struct StrokePoint { pub x: f32, pub y: f32, pub pressure: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum GradientKind { Linear, Radial, Angle, Reflected, Diamond }
+
+@derive(Copy, Eq, Show)
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub from: Rgba,
+    pub to: Rgba,
+    pub opacity: f32,
+    pub mode: BlendMode,
+}
+
+pub fn Brush.default() -> Brush {
+    Brush { size: 20.0, hardness: 1.0, opacity: 1.0, flow: 1.0, spacing: 0.1, color: Rgba.black(), mode: BlendMode.Normal, erase: false, target_mask: false }
+}
+
+priv const TILE: i32 = 64
+
+/// Coverage so far and the bytes from before the stroke, for one tile of the canvas.
+priv struct StrokeTile { cover: Vec<f32>, before: Vec<u8> }
+
+/// The stroke being painted.
+priv struct Stroke {
+    brush: Brush,
+    layer: u64,
+    x: f32,
+    y: f32,
+    pressure: f32,
+    /// Distance left to the next dab.
+    left: f32,
+    columns: i32,
+    /// Tiles not painted yet are empty.
+    tiles: Vec<StrokeTile>,
+}
+
+/// Radial shape of a round tip.
+@derive(Copy)
+priv struct Tip { radius: f32, core: f32, shoulder: f32, reach: f32 }
+
+/// Solid core and shoulder width as shares of the radius, for hardness 0 to 1 in tenths.
+priv fn tip_table() -> Vec<(f32, f32)> {
+    [(0.0f32, 0.664f32), (0.14, 0.58), (0.28, 0.50), (0.40, 0.44), (0.52, 0.36), (0.63, 0.29), (0.70, 0.24), (0.78, 0.19), (0.84, 0.15), (0.89, 0.11), (1.0, 0.0)]
+}
+
+priv fn Tip.new(size: f32, hardness: f32) -> Tip {
+    let radius = (size * 0.5).max(0.5)
+    let at = unit_or(hardness, 1.0) * 10.0
+    let k = std.num.min(at.floor().to_u64(), 9)
+    let t = at - k.to_f32()
+    let table = tip_table()
+    let (r0, s0) = table[k]
+    let (r1, s1) = table[k + 1]
+    let edge = (0.3 * radius).min(1.2).max(0.25)
+    let core = (lerp(r0, r1, t) * radius).min(radius - edge).max(0.0)
+    let shoulder = (lerp(s0, s1, t) * radius).max(edge).max(0.001)
+    Tip { radius: radius, core: core, shoulder: shoulder, reach: core + 2.6 * shoulder }
+}
+
+/// exp(-u) as (1 - u/64)^64.
+priv fn soft_exp(u: f32) -> f32 {
+    let g = (1.0 - u / 64.0).clamp(0.0, 1.0)
+    for _ in 0i32..6 { g = g * g }
+    g
+}
+
+priv fn Tip.falloff(t: Tip, d: f32) -> f32 {
+    if d <= t.core { return 1.0 }
+    if d >= t.reach + 0.5 { return 0.0 }
+    let x = (d - t.core) / t.shoulder
+    soft_exp(x * x)
+}
+
+/// Coverage of the pixel whose centre is (dx, dy) from the dab; tips under 3 pixels take 16 samples.
+priv fn Tip.cover(t: Tip, dx: f32, dy: f32) -> f32 {
+    if t.radius >= 3.0 { return t.falloff((dx * dx + dy * dy).sqrt()) }
+    let sum: f32 = 0.0
+    for i in 0i32..16 {
+        let sx = dx + ((i % 4).to_f32() - 1.5) / 4.0
+        let sy = dy + ((i / 4).to_f32() - 1.5) / 4.0
+        sum = sum + t.falloff((sx * sx + sy * sy).sqrt())
+    }
+    sum / 16.0
+}
+
+priv fn clean_brush(b: Brush) -> Brush {
+    Brush {
+        size: if finite(b.size) { b.size.clamp(1.0, 5000.0) } else { 1.0 },
+        hardness: unit_or(b.hardness, 1.0),
+        opacity: unit_or(b.opacity, 1.0),
+        flow: unit_or(b.flow, 1.0),
+        spacing: if finite(b.spacing) { b.spacing.clamp(0.01, 10.0) } else { 0.1 },
+        ..b
+    }
+}
+
+priv fn on_canvas(v: f32) -> f32 { if finite(v) { v.clamp(-100000.0, 100000.0) } else { 0.0 } }
+
+/// The mode or erase and the source colour on one pixel; `k` is the coverage.
+priv fn paint_px(mode: BlendMode, erase: bool, bd: Px, src: Px, k: f32, x: i32, y: i32) -> Px {
+    if k <= 0.0 { return bd }
+    if erase {
+        let a = bd.a * (1.0 - k * src.a)
+        return if a > 0.0 { Px { r: bd.r, g: bd.g, b: bd.b, a: a } } else { Px.clear() }
+    }
+    blend_layer(if mode == BlendMode.PassThrough { BlendMode.Normal } else { mode }, bd, src, k, 1.0, x, y)
+}
+
+/// Starts a stroke with its first dab. The document shows it at once; undo sees one step after end_stroke.
+pub fn Editor.begin_stroke(mut ed: Editor, brush: Brush, x: f32, y: f32, pressure: f32) fails { EditError } {
+    let b = clean_brush(brush)
+    let i = if b.target_mask { ed.mask_target()? } else { ed.pixel_target()? }
+    if !b.target_mask { ed.check_room(i, ed.doc.rect())? }
+    ed.begin(if b.erase { "Eraser" } else { "Brush Stroke" })
+    if b.erase && !b.target_mask && ed.doc.is_background(ed.doc.layers[i].id) {
+        b = Brush { color: ed.paper, mode: BlendMode.Normal, erase: false, ..b }
+    }
+    if !b.target_mask { ed.grow_layer(i, ed.doc.rect()) }
+    let columns = (ed.doc.width + TILE - 1) / TILE
+    let rows = (ed.doc.height + TILE - 1) / TILE
+    let tiles: Vec<StrokeTile> = []
+    for _ in 0..columns.to_u64() * rows.to_u64() { tiles.push(StrokeTile { cover: [], before: [] }) }
+    let p = unit_or(pressure, 1.0)
+    let s = Stroke { brush: b, layer: ed.doc.layers[i].id, x: on_canvas(x), y: on_canvas(y), pressure: p, left: 0.0, columns: columns, tiles: move tiles }
+    ed.dab(mut s, s.x, s.y, p)
+    s.left = dab_step(b, p)
+    ed.painting = .Some(move s)
+}
+
+priv fn dab_step(b: Brush, pressure: f32) -> f32 { ((b.size * pressure).max(1.0) * b.spacing).max(0.5) }
+
+/// Paints on to (x, y) in a straight line. Does nothing without a stroke under way.
+pub fn Editor.stroke_to(mut ed: Editor, x: f32, y: f32, pressure: f32) {
+    let taken: Option<Stroke> = std.mem.replace(mut ed.painting, .None)
+    if move taken is .Some(s) {
+        let tx = on_canvas(x)
+        let ty = on_canvas(y)
+        let tp = unit_or(pressure, 1.0)
+        let dx = tx - s.x
+        let dy = ty - s.y
+        let length = (dx * dx + dy * dy).sqrt()
+        let at = s.left
+        while at <= length && length > 0.0 {
+            let t = at / length
+            let p = lerp(s.pressure, tp, t)
+            ed.dab(mut s, s.x + dx * t, s.y + dy * t, p)
+            at = at + dab_step(s.brush, p)
+        }
+        s.left = at - length
+        s.x = tx
+        s.y = ty
+        s.pressure = tp
+        ed.painting = .Some(move s)
+    }
+}
+
+/// Records the stroke as one undo step.
+pub fn Editor.end_stroke(mut ed: Editor) {
+    let taken: Option<Stroke> = std.mem.replace(mut ed.painting, .None)
+    if move taken is .Some(s) {
+        ed.keep_tiles(move s)
+        ed.commit()
+    }
+}
+
+/// Puts the pixels back as they were before begin_stroke.
+pub fn Editor.cancel_stroke(mut ed: Editor) {
+    let taken: Option<Stroke> = std.mem.replace(mut ed.painting, .None)
+    if move taken is .Some(s) {
+        ed.keep_tiles(move s)
+        let open = ed.close_entry()
+        if move open is .Some(e) { let _ = ed.swap_entry(move e) }
+    }
+}
+
+/// A whole stroke at once.
+pub fn Editor.stroke(mut ed: Editor, brush: Brush, points: [StrokePoint]) fails { EditError } {
+    if points.len() == 0 { fail EditError.BadArgument }
+    ed.begin_stroke(brush, points[0].x, points[0].y, points[0].pressure)?
+    for p in points[1..points.len()] { ed.stroke_to(p.x, p.y, p.pressure) }
+    ed.end_stroke()
+}
+
+priv fn tile_rect(d: Document, columns: i32, k: u64) -> Rect {
+    let c = (k % columns.to_u64()).to_i32()
+    let r = (k / columns.to_u64()).to_i32()
+    Rect.new(c * TILE, r * TILE, TILE, TILE).intersect(d.rect())
+}
+
+/// Turns the stroke's tiles into history patches. A layer that grew has its old image kept already.
+fn Editor.keep_tiles(mut ed: Editor, move s: Stroke) {
+    let i = ed.doc.index_of(s.layer) ?? ed.doc.layers.len()
+    if i >= ed.doc.layers.len() { return }
+    let mask = s.brush.target_mask
+    if !mask && ed.saved.len() > 0 { return }
+    let ox = if mask { 0 } else { ed.doc.layers[i].x }
+    let oy = if mask { 0 } else { ed.doc.layers[i].y }
+    let kind = if mask { PlaneKind.LayerMask } else { PlaneKind.Pixels }
+    let k: u64 = 0
+    for t in move s.tiles {
+        if t.cover.len() > 0 {
+            let r = tile_rect(ed.doc, s.columns, k)
+            ed.keep(move Plane { layer: s.layer, kind: kind, data: PlaneData.Patch { rect: Rect.new(r.x - ox, r.y - oy, r.w, r.h), bytes: move t.before } })
+        }
+        k = k + 1
+    }
+}
+
+fn Editor.dab(mut ed: Editor, mut s: Stroke, x: f32, y: f32, pressure: f32) {
+    if pressure <= 0.0 { return }
+    let tip = Tip.new(s.brush.size * pressure, s.brush.hardness)
+    let reach = tip.reach + 1.0
+    let area = span_rect(x - reach, y - reach, x + reach, y + reach).intersect(ed.doc.rect())
+    if area.is_empty() { return }
+    let i = ed.doc.index_of(s.layer) ?? return
+    for row in area.y / TILE..(area.y + area.h - 1) / TILE + 1 {
+        for col in area.x / TILE..(area.x + area.w - 1) / TILE + 1 {
+            let k = row.to_u64() * s.columns.to_u64() + col.to_u64()
+            let r = tile_rect(ed.doc, s.columns, k)
+            if s.tiles[k].cover.len() == 0 { s.tiles[k] = start_tile(ed.doc.layers[i], r, s.brush.target_mask) }
+            paint_tile(mut ed.doc, i, s.brush, tip, x, y, r, area.intersect(r), mut s.tiles[k])
+        }
+    }
+    ed.touch(area)
+}
+
+priv fn start_tile(l: Layer, r: Rect, mask: bool) -> StrokeTile {
+    let before: Vec<u8> = []
+    if mask {
+        if l.mask is .Some(m) { before = cut_bytes(m.data, m.width, 1, r) }
+    } else {
+        before = cut_bytes(l.image.pixels, l.image.width, 4, Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
+    }
+    StrokeTile { cover: Vec.filled<f32>((r.w * r.h).to_u64(), 0.0), before: move before }
+}
+
+/// Builds the coverage up by one dab and repaints the pixels of `part` from it.
+priv fn paint_tile(mut d: Document, i: u64, b: Brush, tip: Tip, x: f32, y: f32, r: Rect, part: Rect, mut tile: StrokeTile) {
+    let src = Px.from_rgba(b.color)
+    let level = if b.erase { 0.0 } else { lum(src.rgb()) }
+    let ox = d.layers[i].x
+    let oy = d.layers[i].y
+    let none: Option<Mask> = .None
+    let held = if b.target_mask { std.mem.replace(mut d.layers[i].mask, .None) } else { move none }
+    let mask = held ?? Mask.filled(0, 0, 0)
+    for py in part.y..part.y + part.h {
+        let k = ((py - r.y) * r.w + part.x - r.x).to_u64()
+        for px in part.x..part.x + part.w {
+            let v = tip.cover(px.to_f32() + 0.5 - x, py.to_f32() + 0.5 - y) * b.flow
+            if v > 0.0 {
+                let c = tile.cover[k] + v * (b.opacity - tile.cover[k])
+                tile.cover[k] = c
+                if d.selection is .Some(m) { c = c * unit(m.get(px, py)) }
+                if b.target_mask {
+                    mask.set(px, py, to_byte(lerp(unit(tile.before[k]), level, c * src.a)))
+                } else {
+                    let j = k * 4
+                    let bd = Px { r: unit(tile.before[j]), g: unit(tile.before[j + 1]), b: unit(tile.before[j + 2]), a: unit(tile.before[j + 3]) }
+                    d.layers[i].image.set(px - ox, py - oy, paint_px(b.mode, b.erase, bd, src, c, px, py).to_rgba())
+                }
+            }
+            k = k + 1
+        }
+    }
+    if b.target_mask { d.layers[i].mask = .Some(move mask) }
+}
+
+/// The active layer when it has pixels that may change.
+fn Editor.pixel_target(ed: Editor) -> u64 fails { EditError } {
+    let i = ed.doc.index_of(ed.doc.active) ?? fail EditError.NoLayer
+    if ed.doc.layers[i].locked { fail EditError.Locked }
+    if !ed.doc.layers[i].is_pixel() { fail EditError.NotPixel }
+    i
+}
+
+fn Editor.mask_target(ed: Editor) -> u64 fails { EditError } {
+    let i = ed.doc.index_of(ed.doc.active) ?? fail EditError.NoLayer
+    if ed.doc.layers[i].locked { fail EditError.Locked }
+    if ed.doc.layers[i].mask is .None { fail EditError.BadArgument }
+    i
+}
+
+/// Fails when the layer's image would become too large by growing over `r`.
+fn Editor.check_room(ed: Editor, i: u64, r: Rect) fails { EditError } {
+    let u = ed.doc.layers[i].bounds().union(r)
+    if !valid_size(u.w, u.h) { fail EditError.BadSize }
+}
+
+/// Makes the layer's image cover `r`. True when it had to grow, which keeps the old image in history.
+fn Editor.grow_layer(mut ed: Editor, i: u64, r: Rect) -> bool {
+    let b = ed.doc.layers[i].bounds()
+    let u = b.union(r)
+    if !b.is_empty() && u == b { return false }
+    let im = ed.doc.layers[i].image.cropped(Rect.new(u.x - b.x, u.y - b.y, u.w, u.h))
+    ed.swap_image(i, move im)
+    ed.doc.layers[i].x = u.x
+    ed.doc.layers[i].y = u.y
+    true
+}
+
+/// Opens an operation that paints under `r` on the active layer.
+fn Editor.begin_paint(mut ed: Editor, label: str, r: Rect) -> u64 fails { EditError } {
+    let i = ed.pixel_target()?
+    let part = r.intersect(ed.doc.rect())
+    ed.check_room(i, part)?
+    ed.begin(label)
+    if part.is_empty() { return i }
+    if !ed.grow_layer(i, part) { ed.save_image(i) }
+    i
+}
+
+/// Paints `source(x, y)`, a colour with its coverage in the alpha, over `r` within the selection.
+fn Editor.paint_area(mut ed: Editor, i: u64, r: Rect, mode: BlendMode, opacity: f32, erase: bool, source: |i32, i32| -> Px from {}) {
+    let part = r.intersect(ed.doc.rect())
+    let k = unit_or(opacity, 1.0)
+    let ox = ed.doc.layers[i].x
+    let oy = ed.doc.layers[i].y
+    for y in part.y..part.y + part.h {
+        for x in part.x..part.x + part.w {
+            let c = if ed.doc.selection is .Some(m) { k * unit(m.get(x, y)) } else { k }
+            if c <= 0.0 { continue }
+            let src = source(x, y)
+            if src.a <= 0.0 { continue }
+            let bd = Px.from_rgba(ed.doc.layers[i].image.get(x - ox, y - oy))
+            ed.doc.layers[i].image.set(x - ox, y - oy, paint_px(mode, erase, bd, src, c, x, y).to_rgba())
+        }
+    }
+}
+
+/// The selection's box, or the canvas.
+fn Editor.selected_rect(ed: Editor) -> Rect { if ed.doc.selection is .Some(m) { m.bounds() } else { ed.doc.rect() } }
+
+/// Fills the selection, or the whole canvas, on the active layer.
+pub fn Editor.fill(mut ed: Editor, color: Rgba, opacity: f32, mode: BlendMode) fails { EditError } {
+    let r = ed.selected_rect()
+    let i = ed.begin_paint("Fill", r)?
+    let c = Px.from_rgba(color)
+    ed.paint_area(i, r, mode, opacity, false, |_x: i32, _y: i32| -> Px { c })
+    ed.commit()
+}
+
+/// Erases the selection, or the whole layer.
+pub fn Editor.clear(mut ed: Editor) fails { EditError } {
+    let i = ed.pixel_target()?
+    ed.begin("Clear")
+    ed.clear_selected(i)
+    ed.commit()
+}
+
+fn Editor.clear_selected(mut ed: Editor, i: u64) {
+    if ed.doc.is_background(ed.doc.layers[i].id) {
+        ed.save_image(i)
+        let r = ed.selected_rect().intersect(ed.doc.layers[i].bounds())
+        let c = Px.from_rgba(ed.paper)
+        ed.paint_area(i, r, BlendMode.Normal, 1.0, false, |_x: i32, _y: i32| -> Px { c })
+        return
+    }
+    if ed.doc.selection is .None {
+        ed.swap_image(i, move Image.new(0, 0))
+        return
+    }
+    ed.save_image(i)
+    let r = ed.selected_rect().intersect(ed.doc.layers[i].bounds())
+    ed.paint_area(i, r, BlendMode.Normal, 1.0, true, |_x: i32, _y: i32| -> Px { Px { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+}
+
+/// The active layer's pixels on the canvas, or the whole image when that layer has none.
+fn Editor.sampled(ed: Editor) -> Image {
+    if ed.doc.index_of(ed.doc.active) is .Some(i) {
+        let l: view Layer = ed.doc.layers[i]
+        if l.is_pixel() { return l.image.cropped(Rect.new(-coord(l.x), -coord(l.y), ed.doc.width, ed.doc.height)) }
+    }
+    ed.doc.composite()
+}
+
+/// Fills the area of colours like the one at (x, y) on the active layer.
+pub fn Editor.bucket(mut ed: Editor, x: i32, y: i32, color: Rgba, tolerance: i32, contiguous: bool) fails { EditError } {
+    if !(x >= 0 && y >= 0 && x < ed.doc.width && y < ed.doc.height) { fail EditError.BadArgument }
+    let _ = ed.pixel_target()?
+    let area = wand_mask(ed.sampled(), x, y, tolerance, contiguous, ed.doc.selection)
+    let r = area.bounds()
+    let i = ed.begin_paint("Paint Bucket", r)?
+    let c = Px.from_rgba(color)
+    ed.paint_area(i, r, BlendMode.Normal, 1.0, false, |px: i32, py: i32| -> Px { Px { r: c.r, g: c.g, b: c.b, a: c.a * unit(area.get(px, py)) } })
+    ed.commit()
+}
+
+/// Position along the gradient, 0 to 1, for a pixel centre (dx, dy) from the start.
+priv fn gradient_t(kind: GradientKind, dx: f32, dy: f32, gx: f32, gy: f32) -> f32 {
+    let length = (gx * gx + gy * gy).sqrt()
+    if length <= 0.0 { return 1.0 }
+    let along = (dx * gx + dy * gy) / length
+    let across = (dy * gx - dx * gy) / length
+    let t = match kind {
+        .Linear => along / length,
+        .Radial => (dx * dx + dy * dy).sqrt() / length,
+        .Reflected => along.abs() / length,
+        .Diamond => (along.abs() + across.abs()) / length,
+        .Angle => if across == 0.0 && along >= 0.0 { 0.0 } else {
+            let turn = std.f64.atan2(across.to_f64(), along.to_f64()).to_f32() / 6.2831855
+            if turn < 0.0 { turn + 1.0 } else { turn }
+        },
+    }
+    t.clamp(0.0, 1.0)
+}
+
+/// Draws a two-colour gradient over the selection, or the whole canvas.
+pub fn Editor.gradient(mut ed: Editor, g: Gradient) fails { EditError } {
+    if !(finite(g.x0) && finite(g.y0) && finite(g.x1) && finite(g.y1)) { fail EditError.BadArgument }
+    let r = ed.selected_rect()
+    let i = ed.begin_paint("Gradient", r)?
+    // The drag's ends snap to pixel centres.
+    let x0 = on_canvas(g.x0).floor()
+    let y0 = on_canvas(g.y0).floor()
+    let gx = on_canvas(g.x1).floor() - x0
+    let gy = on_canvas(g.y1).floor() - y0
+    let a = Px.from_rgba(g.from)
+    let b = Px.from_rgba(g.to)
+    let kind = g.kind
+    ed.paint_area(i, r, g.mode, g.opacity, false, |x: i32, y: i32| -> Px {
+        let t = gradient_t(kind, x.to_f32() - x0, y.to_f32() - y0, gx, gy)
+        Px { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }
+    })
+    ed.commit()
+}

@@ -1,0 +1,96 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft apps/photocraft-cli/src/args.rs
+namespace photobleed.cli
+
+struct Step { id: str, params: std.json.Value, supplied: bool = false }
+
+struct Plan {
+    action: str, input: str = "", output: str = "", format: str = "",
+    quality: i32 = 0, in_place: bool = false, fresh: Option<std.json.Value> = .None,
+    steps: Vec<Step>
+}
+
+fn parse(args: [str]) -> Plan fails { Problem } {
+    if args.len() == 0 { fail .Usage("Missing subcommand.") }
+    let run = args[0] == "run"
+    let convert = args[0] == "convert"
+    let info = args[0] == "info"
+    if !run && !convert && !info { fail .Usage("Expected run, convert, info or commands.") }
+    let plan = Plan { action: args[0].clone(), steps: [] }
+    let i = 1u64
+    let positional = false
+    while i < args.len() {
+        let raw = args[i].clone()
+        i += 1
+        if !positional && raw == "--" { positional = true; continue }
+        if raw.is_empty() { fail .Usage("Empty argument.") }
+        if positional || !std.text.starts_with(raw, "-") {
+            if plan.input == "" && plan.fresh.is_none() { plan.input = raw.clone() }
+            else if convert && plan.output == "" { plan.output = raw.clone() }
+            else { fail .Usage("Unexpected argument $raw.") }
+            continue
+        }
+        if info && raw == "--compact" { continue }
+        if !info && raw == "--in-place" && !plan.in_place { plan.in_place = true; continue }
+        let flag = raw.clone()
+        let inline = false
+        let value = ""
+        if (try std.text.split_once(raw, "=")) is .Ok(pair) {
+            flag = pair.before.clone()
+            value = pair.after.clone()
+            inline = true
+        }
+        if info || !(flag == "--quality" || flag == "--format" || run && (flag == "--cmd" || flag == "--params" || flag == "--out" || flag == "--new")) {
+            fail .Usage("Unexpected flag $flag.")
+        }
+        if !inline {
+            if i == args.len() || std.text.starts_with(args[i], "-") { fail .Usage("Missing value for $flag.") }
+            value = args[i].clone()
+            i += 1
+        }
+        if value == "" { fail .Usage("Empty value for $flag.") }
+        match flag {
+            "--new" => {
+                if plan.fresh.is_some() || plan.input != "" { fail .Usage("Supply a file or one --new object.") }
+                plan.fresh = .Some(move object(value)?)
+            }
+            "--cmd" => plan.steps.push(move Step { id: value.clone(), params: move object("{}")? })
+            "--params" => {
+                let n = plan.steps.len()
+                if n == 0 || plan.steps[n - 1].supplied { fail .Usage("Use --params once after its --cmd.") }
+                plan.steps[n - 1].params = object(value)?
+                plan.steps[n - 1].supplied = true
+            }
+            "--out" => {
+                if plan.output != "" { fail .Usage("Repeated --out.") }
+                plan.output = value.clone()
+            }
+            "--format" => {
+                if plan.format != "" { fail .Usage("Repeated --format.") }
+                plan.format = std.text.ascii_lower_str(value)
+            }
+            "--quality" => {
+                let q = std.num.parse_i32(value) ?? fail .Usage("Expected --quality 1 to 100.")
+                if q < 1 || q > 100 || plan.quality != 0 { fail .Usage("Use one --quality between 1 and 100.") }
+                plan.quality = q
+            }
+            _ => fail .Usage("Unknown flag $flag.")
+        }
+    }
+    if plan.input == "" && plan.fresh.is_none() { fail .Usage("Supply an input file or --new.") }
+    if !info && plan.output == "" && plan.steps.len() == 0 { fail .Usage("Supply a command or output file.") }
+    if plan.output == "" && (plan.format != "" || plan.quality != 0 || plan.in_place) { fail .Usage("Missing output file.") }
+    if plan.format == "" { plan.format = photobleed.formats.extension(plan.output) }
+    plan
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let left = std.sys.Fs.resolve(a) ?? a.clone()
+    let right = std.sys.Fs.resolve(b) ?? b.clone()
+    if left == right { return true }
+    let src = std.sys.Fs.stat(left) ?? return false
+    let dst = std.sys.Fs.stat(right) ?? return false
+    src.file_id().is_some() && src.file_id() == dst.file_id()
+}

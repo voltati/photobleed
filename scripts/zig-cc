@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Zig 0.15 does not consume clang's end-of-options marker.
+set -eu
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --|-Wl,--push-state|-Wl,--pop-state|-Wl,-z,pack-relative-relocs) ;;
+        -lgtk-3|-lgdk-3|-lcairo|-lpango-1.0|-lpangocairo-1.0)
+            if [[ ${PHOTOBLEED_CLI:-} != 1 ]]; then args+=("$arg"); fi ;;
+        -march=x86-64*) cpu=${arg#-march=}; args+=("-march=${cpu//-/_}") ;;
+        --target=*-unknown-linux-gnu) args+=("${arg/-unknown/}") ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -L"$(dirname "$0")/../build/lib" "${args[@]}"

@@ -1,0 +1,101 @@
+namespace photobleed.formats
+
+pub struct Loaded {
+    pub doc: photobleed.engine.Document
+    pub dropped: Vec<str>
+    pub interchange: bool
+    pub native: bool
+}
+
+pub fn open(path: str) -> photobleed.engine.Document needs { IO } fails { Error } {
+    let loaded = open_with_warnings(path)?
+    move loaded.doc
+}
+
+/// Detect files by signature. The command line can override an export suffix.
+pub fn open_with_warnings(path: str) -> Loaded needs { IO } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, BYTE_LIMIT) ?? fail .Read
+    decode_bytes(bytes, path)?
+}
+
+pub fn decode_bytes(bytes: [u8], path: str) -> Loaded needs { Codec } fails { Error } {
+    if bytes.len() > BYTE_LIMIT { fail .Size }
+    let name = std.path.file_name(path) ?? path.clone()
+    if tag(bytes, 0, b"PBLD") { return Loaded { doc: move decode_project(bytes)?, dropped: [], interchange: false, native: true } }
+    let dropped = Vec.new<str>()
+    let interchange = true
+    let doc = if tag(bytes, 0, b"8BPS") {
+        decode_psd_with_warnings(bytes, mut dropped)?
+    } else if tag(bytes, 0, b"PK\x03\x04") {
+        if is_ora(bytes) || extension(path) == "ora" { decode_ora(bytes)? }
+        else {
+            let loaded = try { photobleed.pcraft.load(bytes)? } catch { e => fail .Project(photobleed.pcraft.describe(e)) }
+            dropped = move loaded.dropped
+            move loaded.doc
+        }
+    } else {
+        interchange = false
+        let alpha = false
+        let im = read_pixels(bytes, mut alpha, mut dropped)?
+        let flat = photobleed.engine.Document.from_image(name, move im) ?? fail .Size
+        flat.layers[0].background = !alpha
+        // PhotoCraft crates/io/src/flat.rs opens an RGBA file as Layer 0.
+        if alpha { flat.layers[0].name = "Layer 0" }
+        flat
+    }
+    doc.name = name.clone()
+    check_size(doc.width, doc.height)?
+    Loaded { doc: move doc, dropped: move dropped, interchange, native: false }
+}
+
+pub fn extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
+
+pub fn editable(ext: str) -> bool { ext == "pbleed" || ext == "psd" || ext == "pcraft" || ext == "ora" }
+
+/// Save never flattens a document. Raster export is explicit.
+pub fn save(doc: photobleed.engine.Document, path: str) needs { IO } fails { Error } {
+    let ext = extension(path)
+    if !editable(ext) { fail .Unsupported("choose .pbleed, .psd, .ora or .pcraft to keep layers") }
+    if ext == "ora" { check_ora_save(doc)? }
+    export_as(doc, path, ext, 0)?
+}
+
+pub fn export_image(doc: photobleed.engine.Document, path: str, quality: i32) needs { IO } fails { Error } {
+    export_as(doc, path, extension(path), quality)?
+}
+
+pub fn export_as(doc: photobleed.engine.Document, path: str, ext: str, quality: i32) needs { IO } fails { Error } {
+    let bytes = encode_bytes(doc, ext, quality)?
+    // SystemFs.write syncs file and parent directory and preserves POSIX
+    // mode bits. Resolve first so a Save through a symlink retains the link.
+    let target = std.sys.Fs.resolve(path) ?? fail .Write
+    std.sys.Fs.write(target, bytes) ?? fail .Write
+}
+
+priv fn document_png(doc: photobleed.engine.Document, quality: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    if quality < 0 || quality > 100 { fail .Encode }
+    let size = doc.width.to_u64() * doc.height.to_u64() * 4
+    if size <= PNG_PIXEL_BYTES && doc.has_opaque_flat_layer() {
+        let l: view photobleed.engine.Layer = doc.layers[0]
+        // RGB opens as a protected Background. Keep an ordinary opaque layer
+        // editable on reopen by retaining its alpha channel.
+        if doc.is_background(l.id) { return encode_png_background(l.image.pixels, doc.width, doc.height)? }
+        return encode_png(l.image.pixels, doc.width, doc.height)?
+    }
+    write_raster(move doc.composite(), "png", quality)?
+}
+
+pub fn encode_bytes(doc: photobleed.engine.Document, ext: str, quality: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    check_size(doc.width, doc.height)?
+    let bytes = match ext {
+        "pbleed" => encode_project(doc)?
+        "pcraft" => try { photobleed.pcraft.encode(doc)? } catch { e => fail .Project(photobleed.pcraft.describe(e)) }
+        "ora" => encode_ora(doc)?
+        "psd" => encode_psd(doc, doc.composite())?
+        "png" => document_png(doc, quality)?
+        "jpg" | "jpeg" | "webp" => write_raster(move doc.composite(), ext, quality)?
+        _ => fail .Format
+    }
+    if bytes.len() > BYTE_LIMIT { fail .Size }
+    bytes
+}

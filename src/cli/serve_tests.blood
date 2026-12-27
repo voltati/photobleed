@@ -1,0 +1,122 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft standard input protocol examples, docs/control-protocol.md.
+namespace photobleed.cli
+
+priv fn rpc(mut s: ServeSession, roots: ServeRoots, method: str, p: str, ok: bool) -> std.json.Value
+    needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
+    let line = "{\"id\":\"a\\\"b\",\"method\":\"$method\",\"params\":$p}"
+    let reply = object(serve_frame(mut s, roots, line))?
+    if boolean(reply, "ok", false)? != ok || string(reply, "id", "")? != "a\"b" { fail .Invalid(reply.encode()) }
+    reply.get(if ok { "result" } else { "error" }) ?? fail .Invalid("Invalid response envelope.")
+}
+
+test "serve persists edits and switches documents by index" {
+    provide { std.os.Libc, photobleed.formats.Codec } {
+        let s = ServeSession.new()
+        let roots = serve_roots(["serve"])?
+        defer ServeRoots.close(move roots)
+        let before = rpc(mut s, roots, "engine.commands", "{\"filter\":\"EDIT.FILL\"}", true)?
+        assert before.len() == 1
+        assert before.at_view(0) is .Some(spec) && !boolean(spec, "enabled", true)?
+        let _ = rpc(mut s, roots, "doc.new", "{\"width\":6,\"height\":4,\"name\":\"First\"}", true)?
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"edit.fill\",\"params\":{\"color\":\"#336699\"}}", true)?
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"file.new\",\"params\":{\"width\":1,\"height\":2}}", true)?
+        let first = rpc(mut s, roots, "doc.inspect", "{\"index\":0}", true)?
+        assert string(first, "name", "")? == "First" && s.active == 1
+        let png = rpc(mut s, roots, "doc.render", "{\"index\":0,\"maxSide\":3}", true)?
+        assert string(png, "base64", "")?.starts_with("iVBOR") && s.active == 1
+        let _ = rpc(mut s, roots, "doc.select", "{\"index\":0}", true)?
+        let _ = rpc(mut s, roots, "doc.close", "{\"index\":\"1\"}", false)?
+        assert s.docs.len() == 2 && s.active == 0
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"edit.undo\"}", true)?
+        assert s.docs[0].ed.can_redo()
+        let prior = s.docs[0].revision
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\",\"params\":{\"opacity\":11}}", false)?
+        assert s.docs[0].revision == prior && s.docs[0].ed.can_redo() && s.docs[0].ed.doc.layers.len() == 1
+        let _ = rpc(mut s, roots, "doc.close", "null", true)?
+        let list = rpc(mut s, roots, "session.list", "{}", true)?
+        assert list.get("documents")?.len() == 1 && s.active == 0
+    }
+}
+
+test "serve batch stops or continues on error and rejects recursion" {
+    provide { std.os.Libc, photobleed.formats.Codec } {
+        let s = ServeSession.new()
+        let roots = serve_roots(["serve"])?
+        defer ServeRoots.close(move roots)
+        let steps = "[{\"method\":\"doc.new\",\"params\":{\"width\":2,\"height\":4}},{\"method\":\"batch\"},{\"command\":\"layer.new.layer\"}]"
+        let one = rpc(mut s, roots, "batch", "{\"steps\":$steps}", true)?
+        assert one.get("completed")?.as_u64() == .Some(1) && one.get("results")?.len() == 2
+        let two = rpc(mut s, roots, "batch", "{\"steps\":$steps,\"stopOnError\":false}", true)?
+        assert two.get("failed")?.as_u64() == .Some(1) && two.get("completed")?.as_u64() == .Some(2)
+        assert s.docs[1].ed.doc.layers.len() == 2
+        let many = std.text.repeat("{\"method\":\"doc.close\"},", 256)
+        let _ = rpc(mut s, roots, "batch", "{\"steps\":[${many}{}]}", false)?
+        assert s.docs.len() == 2
+    }
+}
+
+test "serve denies implicit files and checks sizes before editing" {
+    provide { std.os.Libc, photobleed.formats.Codec } {
+        let s = ServeSession.new()
+        let roots = serve_roots(["serve"])?
+        defer ServeRoots.close(move roots)
+        let _ = rpc(mut s, roots, "doc.new", "{\"width\":12,\"height\":3}", true)?
+        for method in ["doc.open", "doc.save", "doc.render"] {
+            let _ = rpc(mut s, roots, method, "{\"path\":\"file.png\"}", false)?
+        }
+        for name in ["..", ".", "../x", "/x", "sub/file", "a\\b", "x\x00.png"] {
+            assert (try serve_name(object("{\"path\":${std.json.encode(name)}}")?)).is_err()
+        }
+        for id in ["image.imageSize", "image.canvasSize", "image.crop"] {
+            let pos = if id == "image.crop" { "\"x\":0,\"y\":0," } else { "" }
+            let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"$id\",\"params\":{${pos}\"width\":10000,\"height\":10000}}", false)?
+        }
+        assert s.docs[0].ed.doc.width == 12 && s.docs[0].peak == 36
+    }
+}
+
+test "serve reads several lines, discards excess bytes and accepts a final unterminated request" {
+    provide { std.os.Libc, photobleed.formats.Codec, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" \r\n{bad json}\n")
+        std.sys.Stdio.Capture.feed_text(std.text.repeat("x", SERVE_REQUEST_LIMIT + 10))
+        std.sys.Stdio.Capture.feed_text("{\"method\":\"doc.new\"}\n{\"id\":4,\"method\":\"session.list\"}")
+        assert serve(["serve", "--no-gpu"])? == 0
+        let lines = std.text.lines(std.sys.Stdio.Capture.stdout_text()?)
+        assert lines.len() == 3
+        assert !boolean(object(lines[0])?, "ok", true)?
+        assert !boolean(object(lines[1])?, "ok", true)?
+        let last = object(lines[2])?
+        assert last.get("id")?.as_u64() == .Some(4) && last.get("result")?.get("documents")?.len() == 0
+    }
+}
+
+priv fn serve_cleanup(path: str) needs { std.os.Libc } { let _ = try std.os.remove_all(path) }
+
+test "serve saves new files only and refuses symbolic links even inside the root" {
+    if std.os.linux() {
+        provide { std.os.Libc, std.sys.SystemEnv, photobleed.formats.Codec } {
+            let dir = std.os.temp_dir(std.sys.temp_dir(), "photobleed-serve")?
+            defer serve_cleanup(dir)
+            let roots = serve_roots(["serve", "--automation-read-root", dir.clone(), "--automation-write-root", dir.clone()])?
+            defer ServeRoots.close(move roots)
+            let s = ServeSession.new()
+            let _ = rpc(mut s, roots, "doc.new", "{\"width\":6,\"height\":4}", true)?
+            let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
+            let copy = rpc(mut s, roots, "doc.save", "{\"path\":\"copy.pcraft\"}", true)?
+            assert copy.get("warnings")?.len() > 0 && s.docs[0].saved != s.docs[0].revision
+            let file = "{\"path\":\"native.pbleed\"}"
+            let _ = rpc(mut s, roots, "doc.save", file, true)?
+            assert s.docs[0].saved == s.docs[0].revision
+            let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
+            let _ = rpc(mut s, roots, "doc.save", file, false)?
+            assert s.docs[0].saved != s.docs[0].revision
+            std.os.symlink("native.pbleed", "$dir/link.pbleed")?
+            let _ = rpc(mut s, roots, "doc.open", "{\"path\":\"link.pbleed\"}", false)?
+            let _ = rpc(mut s, roots, "doc.save", "{\"path\":\"link.pbleed\"}", false)?
+            let opened = rpc(mut s, roots, "doc.open", file, true)?
+            assert opened.get("layers")?.as_u64() == .Some(2)
+        }
+    }
+}

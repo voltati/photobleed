@@ -1,0 +1,762 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/compose/src/adjust.rs and crates/compose/src/adjust/{tone,color,channels}.rs.
+// Evaluates colour adjustments on float pixels, with the 8-bit document rules.
+namespace photobleed.engine
+
+priv const LUT_SIZE: u64 = 4096
+
+/// Applies `f` to the colour of every pixel that has alpha.
+priv fn map_rgb(mut buf: Vec<Px>, f: |Rgb| -> Rgb from {}) {
+    for i in 0..buf.len() {
+        let p = buf[i]
+        if p.a <= 0.0 { continue }
+        let c = f(p.rgb())
+        buf[i] = Px { r: c.r, g: c.g, b: c.b, a: p.a }
+    }
+}
+
+priv fn finite(v: f32) -> bool { v - v == 0.0 }
+
+// ---- lookup tables ----
+
+/// Reads a table over 0..1 with linear interpolation.
+priv fn lut(table: Vec<f32>, v: f32) -> f32 {
+    let last = table.len() - 1
+    let x = v.clamp(0.0, 1.0) * last.to_f32()
+    let i = x.to_u64()
+    let j = std.num.min(i + 1, last)
+    let f = x - i.to_f32()
+    table[i] * (1.0 - f) + table[j] * f
+}
+
+priv fn lut_x(k: u64) -> f32 { k.to_f32() / (LUT_SIZE - 1).to_f32() }
+
+priv fn apply_luts(mut buf: Vec<Px>, r: Vec<f32>, g: Vec<f32>, b: Vec<f32>) {
+    for i in 0..buf.len() {
+        let p = buf[i]
+        if p.a <= 0.0 { continue }
+        buf[i] = Px { r: lut(r, p.r), g: lut(g, p.g), b: lut(b, p.b), a: p.a }
+    }
+}
+
+// ---- Levels ----
+
+/// The midtone gamma. Above 1 a toe of slope 2^g joins the power curve near black.
+priv fn levels_gamma(u: f32, g: f32) -> f32 {
+    let c = 1.0 / g
+    if g <= 1.0 { return u.pow(c) }
+    let a = g.exp2()
+    let q: f32 = 2.2
+    let u1 = ((1.0 - c / q) / (a * (1.0 - 1.0 / q))).pow(1.0 / (1.0 - c))
+    if u >= u1 || u1 <= 0.0 { return u.pow(c) }
+    let b = (a * u1 - u1.pow(c)) / u1.pow(q)
+    if !finite(b) { return u.pow(c) }
+    a * u - b * u.pow(q)
+}
+
+/// Stretch, gamma and output range, each rounded half up to a whole 8-bit level.
+priv fn levels(ch: LevelsChannel, v: f32) -> f32 {
+    let q: f32 = 255.0
+    // An empty or reversed input range is a step just above the black point.
+    let in_black = if ch.in_white - ch.in_black > 0.000001 { ch.in_black } else { ((ch.in_black * q + 0.001).floor() + 0.5) / q }
+    let range = (ch.in_white - in_black).max(0.000001)
+    let x = (v * q).round() / q
+    let u = (((x - in_black) / range).clamp(0.0, 1.0) * q + 0.5 + 0.001).floor() / q
+    let t = (levels_gamma(u, ch.gamma.max(0.01)) * q + 0.5).floor() / q
+    ((ch.out_black + t * (ch.out_white - ch.out_black)) * q + 0.5).floor() / q
+}
+
+priv fn levels_lut(master: LevelsChannel, ch: LevelsChannel) -> Vec<f32> {
+    // Only 256 distinct inputs exist after the first rounding.
+    let steps: Vec<f32> = [levels(master, levels(ch, k.to_f32() / 255.0)) for k in 0..256]
+    [steps[(lut_x(k) * 255.0).round().to_u64()] for k in 0..LUT_SIZE]
+}
+
+// ---- Curves ----
+
+/// Points sorted by input, without duplicates.
+priv fn curve_points(points: Vec<CurvePoint>) -> Vec<CurvePoint> {
+    let pts: Vec<CurvePoint> = []
+    for p in points {
+        if !finite(p.input) || !finite(p.output) { continue }
+        let at = pts.len()
+        while at > 0 && pts[at - 1].input > p.input { at = at - 1 }
+        if at > 0 && (pts[at - 1].input - p.input).abs() < 0.000001 { continue }
+        if at < pts.len() && (pts[at].input - p.input).abs() < 0.000001 { continue }
+        pts.push(p)
+        let k = pts.len() - 1
+        while k > at {
+            pts.swap(k, k - 1)
+            k = k - 1
+        }
+    }
+    pts
+}
+
+/// Second derivatives of the natural cubic spline through the points.
+priv fn spline_bends(pts: Vec<CurvePoint>) -> Vec<f64> {
+    let n = pts.len()
+    let m2 = Vec.filled<f64>(n, 0.0)
+    if n < 3 { return m2 }
+    let c = Vec.filled<f64>(n, 0.0)
+    let d = Vec.filled<f64>(n, 0.0)
+    for i in 1..n - 1 {
+        let h0 = pts[i].input.to_f64() - pts[i - 1].input.to_f64()
+        let h1 = pts[i + 1].input.to_f64() - pts[i].input.to_f64()
+        let r = (pts[i + 1].output.to_f64() - pts[i].output.to_f64()) / h1 - (pts[i].output.to_f64() - pts[i - 1].output.to_f64()) / h0
+        let denom = (h0 + h1) / 3.0 - h0 / 6.0 * c[i - 1]
+        c[i] = h1 / 6.0 / denom
+        d[i] = (r - h0 / 6.0 * d[i - 1]) / denom
+    }
+    let i = n - 2
+    while i > 0 {
+        m2[i] = d[i] - c[i] * m2[i + 1]
+        i = i - 1
+    }
+    m2
+}
+
+/// The curve at `n` evenly spaced inputs from 0 to 1: a natural spline, or straight lines with
+/// `pencil`; flat outside the end points. Fewer than two points is the identity.
+pub fn curve_samples(points: Vec<CurvePoint>, pencil: bool, n: u64) -> Vec<f32> {
+    let last = std.num.max(n, 2) - 1
+    let pts = curve_points(points)
+    let count = pts.len()
+    if count < 2 { return [k.to_f32() / last.to_f32() for k in 0..n] }
+    let bends = if pencil { Vec.filled<f64>(count, 0.0) } else { spline_bends(pts) }
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    for k in 0..n {
+        let x = k.to_f32() / last.to_f32()
+        if x <= pts[0].input {
+            out.push(pts[0].output.clamp(0.0, 1.0))
+            continue
+        }
+        if x >= pts[count - 1].input {
+            out.push(pts[count - 1].output.clamp(0.0, 1.0))
+            continue
+        }
+        while x > pts[i + 1].input { i = i + 1 }
+        let x0 = pts[i].input.to_f64()
+        let x1 = pts[i + 1].input.to_f64()
+        let h = x1 - x0
+        let a = (x1 - x.to_f64()) / h
+        let b = (x.to_f64() - x0) / h
+        let y = a * pts[i].output.to_f64() + b * pts[i + 1].output.to_f64() + ((a * a * a - a) * bends[i] + (b * b * b - b) * bends[i + 1]) * h * h / 6.0
+        out.push(y.to_f32().clamp(0.0, 1.0))
+    }
+    out
+}
+
+/// The channel curve lands on a whole level before the master curve reads it.
+priv fn curve_lut(master: Vec<f32>, ch: Vec<CurvePoint>, pencil: bool) -> Vec<f32> {
+    let steps = curve_samples(ch, pencil, 256)
+    [master[to_byte(steps[to_byte(lut_x(k)).to_u64()]).to_u64()] for k in 0..LUT_SIZE]
+}
+
+// ---- Brightness/Contrast ----
+
+/// The raised Brightness curve: a line up to a knee at 126/255, then a roll-off to white.
+@derive(Copy)
+priv struct Roll { s: f32, e: f32, x0: f32, alpha: f32, hermite: bool, toward_150: f32 }
+
+priv const KNEE: f32 = 0.49411765
+
+priv fn Roll.new(b: f32) -> Roll {
+    let s = std.f32.pow(1.375, b / 50.0)
+    let e = 1.0 / (1.0 + 0.084 * b)
+    let x0 = (KNEE / s).min(1.0)
+    let secant = (1.0 - KNEE) / (1.0 - x0).max(0.000001)
+    let alpha = s / secant
+    let beta = e / secant
+    Roll { s: s, e: e, x0: x0, alpha: alpha, hermite: alpha * alpha + beta * beta <= 9.0, toward_150: ((b - 109.5) / 40.5).clamp(0.0, 1.0) }
+}
+
+/// Cubic Hermite on `t` 0..1 between `y0` and `y1`; the slopes are scaled by the interval.
+priv fn hermite(t: f32, y0: f32, m0: f32, y1: f32, m1: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * m0 + (3.0 * t2 - 2.0 * t3) * y1 + (t3 - t2) * m1
+}
+
+priv fn Roll.eval(r: Roll, x: f32) -> f32 {
+    if x <= r.x0 { return KNEE.min(r.s * x) }
+    let h = (1.0 - r.x0).max(0.000001)
+    let t = ((x - r.x0) / h).clamp(0.0, 1.0)
+    let y = if r.hermite { hermite(t, KNEE, h * r.s, 1.0, h * r.e) } else { 1.0 - (1.0 - KNEE) * (1.0 - t).pow(r.alpha) }
+    y.clamp(0.0, 1.0)
+}
+
+/// The curve at +150: a line, a Hermite, then an exponential approach to white.
+priv fn brightness_150(v: f32) -> f32 {
+    let s: f32 = 2.585
+    let c: f32 = 0.131
+    let d: f32 = 0.4 / 255.0
+    let x1: f32 = 52.0 / 255.0
+    let x2: f32 = 168.0 / 255.0
+    let x = v.clamp(0.0, 1.0)
+    if x <= x1 { return s * x }
+    if x >= x2 { return (1.0 - d * (((1.0 - x) / c).exp() - 1.0)).min(1.0) }
+    let y2 = 1.0 - d * (((1.0 - x2) / c).exp() - 1.0)
+    let m2 = d / c * ((1.0 - x2) / c).exp()
+    let h = x2 - x1
+    hermite((x - x1) / h, s * x1, h * s, y2, h * m2)
+}
+
+priv fn Roll.raised(r: Roll, x: f32) -> f32 {
+    let y = r.eval(x)
+    if r.toward_150 <= 0.0 { return y }
+    let target = brightness_150(x)
+    let held = y.min(target)
+    (held + r.toward_150 * (target - held)).clamp(0.0, 1.0)
+}
+
+/// Contrast -50..100: an S-curve of cubic Hermites pinned at 0, 0.5 and 1.
+priv fn modern_contrast(v: f32, contrast: f32) -> f32 {
+    if contrast == 0.0 { return v }
+    let k = contrast / 128.0
+    let x = v.clamp(0.0, 1.0)
+    let low = x <= 0.5
+    let t = if low { x / 0.5 } else { (1.0 - x) / 0.5 }
+    let y = hermite(t, 0.0, 0.5 * (1.0 - k), 0.5, 0.5 * (1.0 + k))
+    if low { y } else { 1.0 - y }
+}
+
+priv fn brightness_contrast_lut(brightness: f32, contrast: f32) -> Vec<f32> {
+    let b = if finite(brightness) { brightness.clamp(-150.0, 150.0) } else { 0.0 }
+    let roll = Roll.new(b.abs())
+    let out: Vec<f32> = []
+    for k in 0..LUT_SIZE {
+        let x = lut_x(k)
+        let y = if b == 0.0 { x } else if b > 0.0 { roll.raised(x) } else { lowered(roll, x) }
+        out.push(modern_contrast(y, contrast).clamp(0.0, 1.0))
+    }
+    out
+}
+
+/// The inverse of the raised curve, by bisection.
+priv fn lowered(roll: Roll, v: f32) -> f32 {
+    if v <= 0.0 || v >= 1.0 { return v }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi)
+        if roll.raised(mid) < v { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// The straight line of the legacy method in an 8-bit adjustment layer, pivoting at 127.
+priv fn legacy_contrast_lut(brightness: f32, contrast: f32) -> Vec<f32> {
+    let pivot: f32 = 127.0 / 255.0
+    let out: Vec<f32> = []
+    for k in 0..LUT_SIZE {
+        let v = lut_x(k)
+        if contrast >= 100.0 {
+            out.push(if v + brightness.round() / 255.0 >= pivot - 0.5 / 255.0 { 1.0 } else { 0.0 })
+            continue
+        }
+        // Contrast counts in whole 8-bit steps, rounded towards 0.
+        let c = (contrast.max(-100.0) * 2.55).trunc() / 2.55
+        let shift = brightness / 255.0
+        let y = if c >= 0.0 { (v + shift - pivot) / (1.0 - c.min(99.0) / 100.0) + pivot } else { (v - pivot) * (1.0 + c / 100.0) + pivot + shift }
+        out.push(y.clamp(0.0, 1.0))
+    }
+    out
+}
+
+// ---- Exposure ----
+
+priv fn exposure_lut(exposure: f32, offset: f32, gamma: f32) -> Vec<f32> {
+    let m = exposure.exp2()
+    let g = gamma.max(0.01)
+    if m == 1.0 && offset == 0.0 && g == 1.0 { return [lut_x(k) for k in 0..LUT_SIZE] }
+    [exposure_at(lut_x(k), m, offset, g) for k in 0..LUT_SIZE]
+}
+
+priv fn exposure_at(v: f32, m: f32, offset: f32, g: f32) -> f32 {
+    let lin = (v.pow(2.2) * m + offset).max(0.0)
+    let out = if g == 1.0 { lin } else { lin.pow(1.0 / g) }
+    (if out < 0.000244 { out * 93.4 } else { out.pow(1.0 / 2.2) }).clamp(0.0, 1.0)
+}
+
+// ---- colour spaces ----
+
+priv fn to_linear(v: f32) -> f32 { if v <= 0.04045 { v.max(0.0) / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+priv fn from_linear(v: f32) -> f32 { if v <= 0.0031308 { v.max(0.0) * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 } }
+fn Rgb.linear(c: Rgb) -> Rgb { rgb(to_linear(c.r), to_linear(c.g), to_linear(c.b)) }
+fn Rgb.encoded(c: Rgb) -> Rgb { rgb(from_linear(c.r), from_linear(c.g), from_linear(c.b)) }
+
+/// Hue in degrees 0..360 of a colour that isn't grey.
+priv fn hue_degrees(c: Rgb) -> f32 { hue_sixths(c) * 60.0 }
+
+/// Hue 0..6 of a colour that isn't grey.
+priv fn hue_sixths(c: Rgb) -> f32 {
+    let mx = c.max3()
+    let d = mx - c.min3()
+    if d <= 0.0 { return 0.0 }
+    let h = if mx == c.r { ((c.g - c.b) / d).rem_euclid(6.0) } else if mx == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 }
+    h
+}
+
+/// Hue in turns 0..1, as upstream keeps it so that ties round alike, saturation and lightness 0..1.
+@derive(Copy)
+struct Hsl { h: f32, s: f32, l: f32 }
+
+fn Rgb.hsl(c: Rgb) -> Hsl {
+    let mx = c.max3()
+    let mn = c.min3()
+    let l = (mx + mn) / 2.0
+    let d = mx - mn
+    if d < 0.0000001 { return Hsl { h: 0.0, s: 0.0, l: l } }
+    let s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+    Hsl { h: hue_sixths(c) / 6.0, s: s, l: l }
+}
+
+fn Hsl.rgb(c: Hsl) -> Rgb {
+    if c.s <= 0.0 { return grey(c.l) }
+    let q = if c.l < 0.5 { c.l * (1.0 + c.s) } else { c.l + c.s - c.l * c.s }
+    let p = 2.0 * c.l - q
+    let h = c.h
+    rgb(hue_channel(h + 1.0 / 3.0, p, q), hue_channel(h, p, q), hue_channel(h - 1.0 / 3.0, p, q))
+}
+
+priv fn hue_channel(turns: f32, p: f32, q: f32) -> f32 {
+    let t = turns.rem_euclid(1.0)
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+// ---- Hue/Saturation ----
+
+/// Range `i` (0 reds to 5 magentas) with the default extent and no change.
+pub fn HueRange.neutral(i: u64) -> HueRange {
+    let c = 60.0 * i.to_f32()
+    HueRange { hue: 0.0, saturation: 0.0, lightness: 0.0, fade_in: c - 45.0, on_from: c - 15.0, on_to: c + 15.0, fade_out: c + 45.0 }
+}
+
+priv fn HueRange.is_neutral(r: HueRange) -> bool { r.hue == 0.0 && r.saturation == 0.0 && r.lightness == 0.0 }
+
+/// How much hue `deg` belongs to the range, 0..1, with the edges Photoshop uses at 8 bits.
+priv fn HueRange.weight(r: HueRange, deg: f32) -> f32 {
+    let a = r.fade_in
+    let b = (r.on_from - a).rem_euclid(360.0)
+    let c = (r.on_to - a).rem_euclid(360.0).max(b)
+    let d = (r.fade_out - a).rem_euclid(360.0).max(c)
+    let narrow = d < 0.77
+    let up = (deg - (if narrow { 0.0 } else { 0.85 }) - a).rem_euclid(360.0)
+    let down = (deg - (if narrow { 0.0 } else { 0.08 }) - a).rem_euclid(360.0)
+    let rise = if up > d { 0.0 } else if up >= b { 1.0 } else { up / b }
+    let fall = if down <= c { 1.0 } else if down <= d { (d - down) / (d - c) } else { 0.0 }
+    rise.min(fall)
+}
+
+/// The sum of the ranges at one hue in degrees: a hue shift in degrees, and saturation and lightness as fractions.
+/// Saturations add as changes to the factor, not as amounts.
+priv fn range_shift(ranges: Vec<HueRange>, deg: f32) -> Hsl {
+    let hue: f32 = 0.0
+    let light: f32 = 0.0
+    let change: f32 = 0.0
+    let count: u64 = 0
+    let exact: Option<f32> = .None
+    for r in ranges {
+        if r.is_neutral() { continue }
+        let w = r.weight(deg)
+        if w <= 0.0 { continue }
+        hue = hue + w * r.hue
+        light = light + w * r.lightness / 100.0
+        let s = (r.saturation / 100.0).clamp(-1.0, 1.0)
+        if s == 0.0 { continue }
+        count = count + 1
+        exact = if w >= 1.0 { .Some(s) } else { .None }
+        if s > 0.0 {
+            let fade = 1.0 / (1.0 - s).max(1.0 / 128.0)
+            let full = 1.0 / (1.0 - s).max(1.0 / 512.0)
+            change = change + w * (fade - 1.0) + ((w - 0.9) / 0.1).max(0.0) * (full - fade)
+        } else {
+            change = change + w * s
+        }
+    }
+    let f = 1.0 + change
+    let sum = if f > 1.0 { 1.0 - 1.0 / f } else { f - 1.0 }
+    let s = if count == 1 { exact ?? sum } else { sum }
+    Hsl { h: hue, s: s.clamp(-1.0, 1.0), l: light.clamp(-1.0, 1.0) }
+}
+
+/// Raising divides by 1 - s, lowering multiplies by 1 + s.
+priv fn scale_sat(v: f32, by: f32) -> f32 { if by > 0.0 { v / (1.0 - by).max(1.0 / 512.0) } else { v * (1.0 + by) } }
+
+priv fn lighten(v: f32, l: f32) -> f32 { if l > 0.0 { v + (1.0 - v) * l } else { v * (1.0 + l) } }
+
+priv fn hue_saturation(c: Rgb, hue: f32, s: f32, l: f32, colorize: bool, ranges: Vec<HueRange>) -> Rgb {
+    if colorize { return Hsl { h: hue.rem_euclid(360.0) / 360.0, s: s.abs().min(1.0), l: lighten(c.hsl().l, l) }.rgb() }
+    let shift = if ranges.len() == 0 { Hsl { h: 0.0, s: 0.0, l: 0.0 } } else { range_shift(ranges, c.hsl().h * 360.0) }
+    let lit = rgb(lighten(c.r, l), lighten(c.g, l), lighten(c.b, l))
+    // A range's lightness moves towards the pixel's own brightest or darkest channel.
+    let target = if shift.l > 0.0 { lit.max3() } else { lit.min3() }
+    let k = shift.l.abs()
+    let x = rgb(lerp(lit.r, target, k), lerp(lit.g, target, k), lerp(lit.b, target, k)).hsl()
+    let sat = scale_sat(scale_sat(x.s, s), shift.s).clamp(0.0, 1.0)
+    Hsl { h: (x.h + (hue + shift.h) / 360.0).rem_euclid(1.0), s: sat, l: x.l }.rgb()
+}
+
+// ---- Vibrance, the legacy method ----
+
+/// 1 on hues 0 to 30 degrees, fading to 0 by 45 and in again from 300.
+priv fn skin_weight(h: f32) -> f32 {
+    if h <= 30.0 { 1.0 } else if h < 45.0 { (45.0 - h) / 15.0 } else if h < 300.0 { 0.0 } else { (h - 300.0) / 60.0 }
+}
+
+priv fn vibrance_linear(c: Rgb, v: f32) -> Rgb {
+    let mx = c.max3()
+    let mn = c.min3()
+    if mx <= 0.0 || mx - mn <= 0.000000001 { return c }
+    let t = 1.0 - mn / mx
+    let x = 1.0 - t
+    let z = (1.0 - mx).max(0.0)
+    let shape = t * x * (2.0 - t + t * t) * mx * z
+    let t2 = t
+    let v2 = mx
+    if v < 0.0 {
+        let a = -v
+        let shadow = (1.0 - mx * 16.0).max(0.0)
+        t2 = t * (1.0 - a / 4.0) * (1.0 - a + a * t * (1.0 + t) / 2.0) * (1.0 + v * shadow * shadow)
+        v2 = mx - a * shape
+    } else {
+        let ordinary = 0.85 * t + x * (0.14 + z * (0.17 + v * (1.87 - 1.59 * t + 0.42 * z)))
+        let skin = 0.83 * t + x * (t * (1.459 * v - 1.826) + z * (0.626 * v + 0.299 * t))
+        let boost = (ordinary + skin_weight(hue_degrees(c)) * (skin - ordinary)).max(0.0)
+        t2 = (t + v * t * x * boost).min(1.0)
+        v2 = mx + v / 4.0 * shape
+    }
+    let m2 = v2 * (1.0 - t2)
+    let k = (v2 - m2) / (mx - mn)
+    rgb(m2 + (c.r - mn) * k, m2 + (c.g - mn) * k, m2 + (c.b - mn) * k)
+}
+
+priv fn vibrance(c: Rgb, v: f32, s: f32) -> Rgb {
+    let l = c.linear()
+    if v != 0.0 { l = vibrance_linear(l, v) }
+    if s != 0.0 {
+        let g = 0.288 * l.r + 0.712 * l.g
+        l = rgb(g + (1.0 + s) * (l.r - g), g + (1.0 + s) * (l.g - g), g + (1.0 + s) * (l.b - g)).clamped()
+    }
+    l.clamped().encoded()
+}
+
+// ---- Color Balance ----
+
+/// One channel's curve: a Levels with a black point, a white point and a midtone gamma.
+@derive(Copy)
+priv struct BalanceCurve { b: f32, w: f32, e: f32, u0: f32, s0: f32, p: f32, d: f32 }
+
+/// `shadow`, `mid` and `high` are this channel's sliders.
+priv fn BalanceCurve.new(shadows: Rgb, midtones: Rgb, highlights: Rgb, keep_luminosity: bool, shadow: f32, mid: f32, high: f32) -> BalanceCurve {
+    let black = if keep_luminosity { shadows.max3() - shadow } else { (-shadow).max(0.0) }
+    let white = if keep_luminosity { high - highlights.min3() } else { high.max(0.0) }
+    let m = if keep_luminosity { mid - (midtones.max3() + midtones.min3()) / 2.0 } else { mid + (shadow + high) / 2.0 }
+    let gamma = (m / 100.0).exp2()
+    let e = 1.0 / gamma.max(0.01)
+    let out = BalanceCurve { b: black / 255.0, w: 1.0 - white / 255.0, e: e, u0: 0.0, s0: 0.0, p: 0.0, d: 0.0 }
+    if gamma > 1.0 {
+        let s0 = gamma.exp2()
+        let u0 = (2.0 * s0.pow(1.0 / (e - 1.0))).min(1.0)
+        if u0 > 0.0 { out = BalanceCurve { u0: u0, s0: s0, p: u0.pow(e), d: e * u0.pow(e - 1.0), ..out } }
+    }
+    out
+}
+
+priv fn BalanceCurve.eval(k: BalanceCurve, v: f32) -> f32 {
+    if v >= k.w { return 1.0 }
+    if v <= k.b { return 0.0 }
+    let u = (v - k.b) / (k.w - k.b)
+    if u < k.u0 { return hermite(u / k.u0, 0.0, k.u0 * k.s0, k.p, k.u0 * k.d).clamp(0.0, 1.0) }
+    u.pow(k.e)
+}
+
+priv fn slider(v: f32) -> f32 { if finite(v) { v.clamp(-100.0, 100.0) } else { 0.0 } }
+priv fn sliders(c: Rgb) -> Rgb { rgb(slider(c.r), slider(c.g), slider(c.b)) }
+
+// ---- Black & White ----
+
+/// The smallest channel, plus a weighted secondary colour part and a weighted primary part.
+priv fn black_white(c: Rgb, w: [f32; 6]) -> f32 {
+    let mx = c.max3()
+    let mn = c.min3()
+    let mid = c.r + c.g + c.b - mx - mn
+    let primary = if c.r >= c.g && c.r >= c.b { w[0] } else if c.g >= c.b { w[2] } else { w[4] }
+    let secondary = if c.b <= c.r && c.b <= c.g { w[1] } else if c.r <= c.g { w[3] } else { w[5] }
+    (mn + (mid - mn) * secondary / 100.0 + (mx - mid) * primary / 100.0).clamp(0.0, 1.0)
+}
+
+// ---- Photo Filter ----
+
+/// Scales D50 XYZ by the filter colour's, mixed in by the density.
+priv fn photo_filter(c: Rgb, sx: f32, sy: f32, sz: f32) -> Rgb {
+    let l = c.linear()
+    let x = (0.436074 * l.r + 0.385064 * l.g + 0.14308 * l.b) * sx
+    let y = (0.222504 * l.r + 0.716878 * l.g + 0.060618 * l.b) * sy
+    let z = (0.013932 * l.r + 0.097104 * l.g + 0.714173 * l.b) * sz
+    rgb(3.133856 * x - 1.616867 * y - 0.490615 * z, -0.978768 * x + 1.916142 * y + 0.033454 * z, 0.071945 * x - 0.228991 * y + 1.405243 * z).encoded()
+}
+
+// ---- Selective Color ----
+
+priv fn ink_delta(ink: f32, a: f32, k: f32, relative: bool) -> f32 {
+    let d = a + k + a * k
+    let e = if relative { d * ink } else { d }
+    e.max((-ink).min(0.0)).min((1.0 - ink).max(0.0))
+}
+
+priv fn selective_color(c: Rgb, relative: bool, adj: Vec<InkShift>) -> Rgb {
+    let mx = c.max3()
+    let mn = c.min3()
+    let mid = c.r + c.g + c.b - mx - mn
+    let top = mx - mid
+    let low = mid - mn
+    let w: [f32; 9] = [
+        if c.r >= mx { top } else { 0.0 },
+        if c.b <= mn { low } else { 0.0 },
+        if c.g >= mx { top } else { 0.0 },
+        if c.r <= mn { low } else { 0.0 },
+        if c.b >= mx { top } else { 0.0 },
+        if c.g <= mn { low } else { 0.0 },
+        ((mn - 0.5) * 2.0).max(0.0),
+        (1.0 - (mx - 0.5).abs() - (mn - 0.5).abs()).clamp(0.0, 1.0),
+        ((0.5 - mx) * 2.0).max(0.0),
+    ]
+    let out = c
+    for i in 0..std.num.min(adj.len(), 9) {
+        if w[i] <= 0.0 { continue }
+        let a = adj[i]
+        let k = a.black / 100.0
+        out = rgb(
+            out.r - w[i] * ink_delta(1.0 - c.r, a.cyan / 100.0, k, relative),
+            out.g - w[i] * ink_delta(1.0 - c.g, a.magenta / 100.0, k, relative),
+            out.b - w[i] * ink_delta(1.0 - c.b, a.yellow / 100.0, k, relative),
+        )
+    }
+    out.clamped()
+}
+
+// ---- Posterize, Threshold, Gradient Map ----
+
+priv fn posterize(v: f32, levels: u32) -> f32 {
+    let n = std.num.clamp(levels, 2, 255).to_f32()
+    let bin = ((v.clamp(0.0, 1.0) * 255.0).round() * n / 256.0).floor().min(n - 1.0)
+    (bin * 255.0 / (n - 1.0)).floor() / 255.0
+}
+
+/// White where the luminosity, in 14-bit weights rounded to a level, reaches the level.
+priv fn threshold_white(c: Rgb, level: f32) -> bool {
+    let sum = 4915 * to_byte(c.r).to_i32() + 9667 * to_byte(c.g).to_i32() + 1802 * to_byte(c.b).to_i32()
+    sum >= 16384 * (level.clamp(0.0, 1.0) * 255.0).round().to_i32() - 8192
+}
+
+pub fn gradient_at(stops: Vec<GradientStop>, t: f32) -> Rgb {
+    let n = stops.len()
+    if n == 0 { return grey(t) }
+    if n == 1 || t <= stops[0].position { return stops[0].color }
+    for i in 1..n {
+        let b = stops[i]
+        if t <= b.position {
+            let a = stops[i - 1]
+            let k = if b.position > a.position { (t - a.position) / (b.position - a.position) } else { 0.0 }
+            return rgb(lerp(a.color.r, b.color.r, k), lerp(a.color.g, b.color.g, k), lerp(a.color.b, b.color.b, k))
+        }
+    }
+    stops[n - 1].color
+}
+
+/// Hash of a document pixel, the same however the image is split into tiles.
+@overflow(wrap)
+priv fn pixel_hash(x: i32, y: i32) -> u32 {
+    let h = (x.to_u32() * 0x8da6b343) ^ (y.to_u32() * 0xd8163841) ^ 0x9e3779b9
+    h = h ^ (h >> 15)
+    h = h * 0x2c1b3c6d
+    h ^ (h >> 12)
+}
+
+/// Dither amplitude in 8-bit levels for a gradient of that steepness.
+priv fn dither_amp(slope: f32) -> f32 {
+    let xs: [f32; 8] = [0.0, 0.5, 1.0, 1.45, 1.75, 2.2, 2.454, 4.05]
+    let ys: [f32; 8] = [0.5, 1.425, 2.12, 2.39, 3.6, 3.7, 3.7, 8.29]
+    let s = slope.max(0.0)
+    for i in 1..8 {
+        if s < xs[i] { return lerp(ys[i - 1], ys[i], (s - xs[i - 1]) / (xs[i] - xs[i - 1])) }
+    }
+    8.29
+}
+
+priv fn gradient_map(stops: Vec<GradientStop>, t: f32, dither: bool, x: i32, y: i32) -> Rgb {
+    let o = gradient_at(stops, t)
+    if !dither { return o }
+    let h = pixel_hash(x, y)
+    let noise = (h & 0xffff).to_f32() / 65536.0 - 0.5 + 0.38 * ((h >> 16).to_f32() / 65536.0 - 0.5)
+    let lo = (t - 1.0 / 255.0).max(0.0)
+    let hi = (t + 1.0 / 255.0).min(1.0)
+    let a = gradient_at(stops, lo)
+    let b = gradient_at(stops, hi)
+    let slope = rgb((b.r - a.r).abs(), (b.g - a.g).abs(), (b.b - a.b).abs()).max3() / (hi - lo).max(0.000001)
+    let d = noise * dither_amp(slope) / 255.0
+    rgb(o.r + d, o.g + d, o.b + d).clamped()
+}
+
+// ---- Color Lookup ----
+
+priv fn lut3d(table: Vec<f32>, n: u64, c: Rgb, tetrahedral: bool) -> Rgb {
+    let m = (n - 1).to_f32()
+    let pr = c.r.clamp(0.0, 1.0) * m
+    let pg = c.g.clamp(0.0, 1.0) * m
+    let pb = c.b.clamp(0.0, 1.0) * m
+    let ir = std.num.min(pr.to_u64(), n - 2)
+    let ig = std.num.min(pg.to_u64(), n - 2)
+    let ib = std.num.min(pb.to_u64(), n - 2)
+    let fr = pr - ir.to_f32()
+    let fg = pg - ig.to_f32()
+    let fb = pb - ib.to_f32()
+    let out = grey(0.0)
+    for k in 0..8 {
+        let dr = k & 1
+        let dg = (k >> 1) & 1
+        let db = k >> 2
+        let w = if tetrahedral { tetra_weight(fr, fg, fb, dr, dg, db) } else {
+            (if dr == 1 { fr } else { 1.0 - fr }) * (if dg == 1 { fg } else { 1.0 - fg }) * (if db == 1 { fb } else { 1.0 - fb })
+        }
+        if w == 0.0 { continue }
+        let i = (((ib + db) * n + ig + dg) * n + ir + dr) * 3
+        out = rgb(out.r + w * table[i], out.g + w * table[i + 1], out.b + w * table[i + 2])
+    }
+    out
+}
+
+/// Weight of a cube corner: how far the sorted fractions step past it.
+priv fn tetra_weight(fr: f32, fg: f32, fb: f32, dr: u64, dg: u64, db: u64) -> f32 {
+    let inside: f32 = 1.0
+    let outside: f32 = 0.0
+    if dr == 1 { inside = inside.min(fr) } else { outside = outside.max(fr) }
+    if dg == 1 { inside = inside.min(fg) } else { outside = outside.max(fg) }
+    if db == 1 { inside = inside.min(fb) } else { outside = outside.max(fb) }
+    (inside - outside).max(0.0)
+}
+
+priv fn bayer4(x: i32, y: i32) -> f32 {
+    let m: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0]
+    (m[((y & 3) * 4 + (x & 3)).to_u64()] + 0.5) / 16.0 - 0.5
+}
+
+// ---- dispatch ----
+
+/// Applies `a` to `buf`, the pixels of document rectangle `r` row by row. Alpha stays.
+priv fn apply_adjust(a: Adjust, mut buf: Vec<Px>, r: Rect) {
+    match a {
+        .BrightnessContrast { brightness, contrast, legacy } => {
+            let t = if legacy { legacy_contrast_lut(brightness, contrast) } else { brightness_contrast_lut(brightness, contrast) }
+            apply_luts(mut buf, t, t, t)
+        }
+        .Levels { master, red, green, blue } => apply_luts(mut buf, levels_lut(master, red), levels_lut(master, green), levels_lut(master, blue)),
+        .Curves { master, red, green, blue, pencil } => {
+            let m = curve_samples(master, pencil, 256)
+            apply_luts(mut buf, curve_lut(m, red, pencil), curve_lut(m, green, pencil), curve_lut(m, blue, pencil))
+        }
+        .Exposure { exposure, offset, gamma } => {
+            let t = exposure_lut(exposure, offset, gamma)
+            apply_luts(mut buf, t, t, t)
+        }
+        .Vibrance { vibrance: v, saturation } => map_rgb(mut buf, |c| vibrance(c, v / 100.0, saturation / 100.0)),
+        .HueSaturation { hue, saturation, lightness, colorize, ranges } => {
+            let s = (saturation / 100.0).clamp(-1.0, 1.0)
+            let l = (lightness / 100.0).clamp(-1.0, 1.0)
+            map_rgb(mut buf, |c| hue_saturation(c, hue, s, l, colorize, ranges))
+        }
+        .ColorBalance { shadows, midtones, highlights, preserve_luminosity } => {
+            let s = sliders(shadows)
+            let m = sliders(midtones)
+            let h = sliders(highlights)
+            let kr = BalanceCurve.new(s, m, h, preserve_luminosity, s.r, m.r, h.r)
+            let kg = BalanceCurve.new(s, m, h, preserve_luminosity, s.g, m.g, h.g)
+            let kb = BalanceCurve.new(s, m, h, preserve_luminosity, s.b, m.b, h.b)
+            map_rgb(mut buf, |c| rgb(kr.eval(c.r), kg.eval(c.g), kb.eval(c.b)))
+        }
+        .BlackWhite { weights, tint } => {
+            let w: [f32; 6] = [40.0, 60.0, 40.0, 60.0, 20.0, 80.0]
+            for i in 0..std.num.min(weights.len(), 6) { w[i] = weights[i] }
+            if tint is .Some(t) {
+                map_rgb(mut buf, |c| set_lum(t, black_white(c, w)).clamped())
+            } else {
+                map_rgb(mut buf, |c| grey(black_white(c, w)))
+            }
+        }
+        .PhotoFilter { color, density, preserve_luminosity } => {
+            let d = unit_or(density, 0.0)
+            let l = color.clamped().linear()
+            let sx = 1.0 - d + d * (0.436074 * l.r + 0.385064 * l.g + 0.14308 * l.b) / 0.96422
+            let sy = 1.0 - d + d * (0.222504 * l.r + 0.716878 * l.g + 0.060618 * l.b)
+            let sz = 1.0 - d + d * (0.013932 * l.r + 0.097104 * l.g + 0.714173 * l.b) / 0.82521
+            if preserve_luminosity {
+                map_rgb(mut buf, |c| set_lum(photo_filter(c, sx, sy, sz), lum(c)).clamped())
+            } else {
+                map_rgb(mut buf, |c| photo_filter(c, sx, sy, sz).clamped())
+            }
+        }
+        .ChannelMixer { matrix, monochrome } => {
+            if matrix.len() < (if monochrome { 1 } else { 3 }) { return }
+            let r0 = matrix[0]
+            if monochrome {
+                map_rgb(mut buf, |c| grey(r0.mix(c)))
+            } else {
+                let r1 = matrix[1]
+                let r2 = matrix[2]
+                map_rgb(mut buf, |c| rgb(r0.mix(c), r1.mix(c), r2.mix(c)))
+            }
+        }
+        .ColorLookup { lut: table, size, tetrahedral, dither, .. } => {
+            let n = size.to_u64()
+            if n < 2 || n > 256 || table.len() < n * n * n * 3 { return }
+            let i: u64 = 0
+            for y in 0..r.h {
+                for x in 0..r.w {
+                    let p = buf[i]
+                    if p.a > 0.0 {
+                        let c = lut3d(table, n, p.rgb(), tetrahedral)
+                        let d = if dither { bayer4(r.x + x, r.y + y) / 255.0 } else { 0.0 }
+                        let o = rgb(c.r + d, c.g + d, c.b + d).clamped()
+                        buf[i] = Px { r: o.r, g: o.g, b: o.b, a: p.a }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        .Invert => map_rgb(mut buf, |c| rgb(1.0 - c.r, 1.0 - c.g, 1.0 - c.b)),
+        .Grayscale => map_rgb(mut buf, |c| grey((c.max3() + c.min3()) / 2.0)),
+        .Posterize { levels: n } => map_rgb(mut buf, |c| rgb(posterize(c.r, n), posterize(c.g, n), posterize(c.b, n))),
+        .Threshold { level } => map_rgb(mut buf, |c| grey(if threshold_white(c, level) { 1.0 } else { 0.0 })),
+        .GradientMap { stops, reverse, dither } => {
+            let i: u64 = 0
+            for y in 0..r.h {
+                for x in 0..r.w {
+                    let p = buf[i]
+                    if p.a > 0.0 {
+                        let l = lum(p.rgb())
+                        let c = gradient_map(stops, if reverse { 1.0 - l } else { l }, dither, r.x + x, r.y + y)
+                        buf[i] = Px { r: c.r, g: c.g, b: c.b, a: p.a }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        .SelectiveColor { relative, adjustments } => map_rgb(mut buf, |c| selective_color(c, relative, adjustments)),
+    }
+}
+
+priv fn MixRow.mix(m: MixRow, c: Rgb) -> f32 { (m.red * c.r + m.green * c.g + m.blue * c.b + m.constant).clamp(0.0, 1.0) }
+
+/// The adjusted colour of one 8-bit pixel.
+pub fn Adjust.color(a: Adjust, c: Rgba) -> Rgba {
+    let buf: Vec<Px> = [Px.from_rgba(c)]
+    apply_adjust(a, mut buf, Rect.new(0, 0, 1, 1))
+    buf[0].to_rgba()
+}

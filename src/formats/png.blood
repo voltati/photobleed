@@ -1,0 +1,138 @@
+namespace photobleed.formats
+
+// PNG filters operate on individual bytes modulo 256, including straight alpha.
+// Sub compares the previous pixel and Up compares the previous row. Sample
+// columns to choose a direction without filtering the entire image twice.
+priv fn prefer_up(p: [u8], at: u64, stride: u64) -> bool {
+    if at == 0 { return false }
+    let left = 0i32
+    let above = 0i32
+    let i = at + 4
+    while i < at + stride {
+        let v = p[i].to_i32()
+        left += (v - p[i - 4].to_i32()).abs()
+        above += (v - p[i - stride].to_i32()).abs()
+        i += 67
+    }
+    above <= left
+}
+
+priv fn filter_row(p: [u8], at: u64, stride: u64, mut dst: [u8]) {
+    let up = prefer_up(p, at, stride)
+    let step = if up { stride } else { 4u64 }
+    dst[0] = if up { 2 } else { 1 }
+    let j = 0u64
+    if !up {
+        for k in 0u64..4 { dst[k + 1] = p[at + k] }
+        j = 4
+    }
+    while j + 16 <= stride {
+        let a = std.simd.u8x16.load(p, at + j)
+        let b = std.simd.u8x16.load(p, at + j - step)
+        std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(a, b), mut dst, j + 1)
+        j += 16
+    }
+    while j < stride {
+        dst[j + 1] = p[at + j].wrapping_sub(p[at + j - step])
+        j += 1
+    }
+}
+
+// Sub and Up commute with removing the alpha channel. Filter four source
+// pixels at once and pack RGB directly into the scanline. Each store has
+// four scratch bytes overwritten by the next group or the scalar tail.
+priv fn filter_rgb(p: [u8], at: u64, stride: u64, mut dst: [u8]) -> bool {
+    let up = prefer_up(p, at, stride)
+    let step = if up { stride } else { 4u64 }
+    dst[0] = if up { 2 } else { 1 }
+    let i = at
+    let j = 1u64
+    if !up {
+        if p[i + 3] != 255 { return false }
+        for k in 0u64..3 { dst[j + k] = p[i + k] }
+        i += 4
+        j += 3
+    }
+    let pack_rgb = std.simd.u8x16.from_array([0,1,2,4,5,6,8,9,10,12,13,14,0,0,0,0])
+    let opacity = std.simd.u8x16.splat(255)
+    while j + 16 <= dst.len() {
+        let a = std.simd.u8x16.load(p, i)
+        let b = std.simd.u8x16.load(p, i - step)
+        opacity = std.simd.u8x16.min(opacity, a)
+        let delta = std.simd.u8x16.wrapping_sub(a, b)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(delta, pack_rgb), mut dst, j)
+        i += 16
+        j += 12
+    }
+    let minimum = std.simd.u8x16.to_array(opacity)
+    if minimum[3] != 255 || minimum[7] != 255 || minimum[11] != 255 || minimum[15] != 255 { return false }
+    while i < at + stride {
+        if p[i + 3] != 255 { return false }
+        for k in 0u64..3 { dst[j + k] = p[i + k].wrapping_sub(p[i - step + k]) }
+        i += 4
+        j += 3
+    }
+    true
+}
+
+// Only the document exporter opts in for a known opaque Background.
+// Check alpha during filtering so stale layer flags cannot discard a channel.
+fn encode_png_background(p: [u8], w: i32, h: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    check_size(w, h)?
+    let stride = w.to_u64() * 4
+    if p.len() != stride * h.to_u64() || p.len() > PNG_PIXEL_BYTES { fail .Size }
+    let row = w.to_u64() * 3 + 1
+    let raw = Vec.filled(row * h.to_u64(), 0u8)
+    for y in 0u64..h.to_u64() {
+        let at = row * y
+        if !filter_rgb(p, y * stride, stride, mut raw.slice_mut(at, at + row)) {
+            return encode_png(p, w, h)?
+        }
+    }
+    finish_png(raw, w, h, 2)?
+}
+
+fn encode_png(p: [u8], w: i32, h: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    let stride = w.to_u64() * 4
+    let raw = Vec.filled((stride + 1) * h.to_u64(), 0u8)
+    for y in 0u64..h.to_u64() {
+        let at = (stride + 1) * y
+        filter_row(p, y * stride, stride, mut raw.slice_mut(at, at + stride + 1))
+    }
+
+    finish_png(raw, w, h, 6)?
+}
+
+priv fn serial_png(raw: [u8]) -> Vec<u8> needs { Codec } fails { Error } {
+    // Compress directly into a single IDAT. PNG framing takes 57 bytes:
+    // signature (8), IHDR (25), IDAT framing (12) and IEND (12).
+    let c = Codec.compressor(1)
+    if c == 0 { fail .Encode }
+    defer Codec.free_compressor(c)
+    let cap = Codec.bound(c, raw.len())
+    if cap == 0 || cap > BYTE_LIMIT - 57 { fail .Size }
+    let out = Vec.filled(cap + 57, 0u8)
+    let n = Codec.compress(c, raw, mut out.slice_mut(41, 41 + cap))
+    if n == 0 || n > cap { fail .Encode }
+    out.truncate(57 + n)
+    out
+}
+
+priv fn finish_png(raw: [u8], w: i32, h: i32, color: u8) -> Vec<u8> needs { Codec } fails { Error } {
+    let out = parallel_png(raw)
+    if out.is_empty() { out = serial_png(raw)? }
+    let n = out.len() - 57
+    out.copy_from_slice(0, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 0, 16)
+    out.put_u32_be(16, w.to_u32())
+    out.put_u32_be(20, h.to_u32())
+    out[24] = 8
+    out[25] = color
+    let header_crc = Codec.crc32(0, out[12..29])
+    out.put_u32_be(29, header_crc)
+    out.put_u32_be(33, n.to_u32())
+    out.copy_from_slice(37, b"IDAT", 0, 4)
+    let crc = Codec.crc32(0, out[37..41 + n])
+    out.put_u32_be(41 + n, crc)
+    out.copy_from_slice(45 + n, b"\x00\x00\x00\x00IEND\xae\x42\x60\x82", 0, 12)
+    out
+}

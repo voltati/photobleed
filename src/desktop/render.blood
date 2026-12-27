@@ -1,0 +1,253 @@
+namespace photobleed
+
+pub extern service Draw {
+    fn reset(c: u64) = "cairo_new_path"
+    fn preserve(c: u64) = "cairo_stroke_preserve"
+    fn linear(x: f64, y: f64, x1: f64, y1: f64) -> u64 = "cairo_pattern_create_linear"
+    fn stop(p: u64, offset: f64, r: f64, g: f64, b: f64, alpha: f64) = "cairo_pattern_add_color_stop_rgba"
+    fn pattern(c: u64, p: u64) = "cairo_set_source"
+    fn free_pattern(p: u64) = "cairo_pattern_destroy"
+    fn replace(c: u64, op: i32) = "cairo_set_operator"
+    fn save(c: u64) = "cairo_save"
+    fn restore(c: u64) = "cairo_restore"
+    fn rectangle(c: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn clip(c: u64) = "cairo_clip"
+    fn fill(c: u64) = "cairo_fill"
+    fn stroke(c: u64) = "cairo_stroke"
+    fn line_width(c: u64, w: f64) = "cairo_set_line_width"
+    fn cap(c: u64, mode: i32) = "cairo_set_line_cap"
+    fn join(c: u64, mode: i32) = "cairo_set_line_join"
+    fn dash(c: u64, @ptr steps: [f64], n: i32, offset: f64) = "cairo_set_dash"
+    fn start(c: u64, x: f64, y: f64) = "cairo_move_to"
+    fn line(c: u64, x: f64, y: f64) = "cairo_line_to"
+    fn arc(c: u64, x: f64, y: f64, r: f64, a: f64, b: f64) = "cairo_arc"
+    fn shift(c: u64, x: f64, y: f64) = "cairo_translate"
+    fn scale(c: u64, x: f64, y: f64) = "cairo_scale"
+    fn source(c: u64) -> u64 = "cairo_get_source"
+    fn filter(p: u64, mode: i32) = "cairo_pattern_set_filter"
+    fn extend(p: u64, mode: i32) = "cairo_pattern_set_extend"
+    fn pixbuf(c: u64, p: u64, x: f64, y: f64) = "gdk_cairo_set_source_pixbuf"
+    fn wrap(@ptr src: [u8], space: i32, alpha: i32, bits: i32, w: i32, h: i32, stride: i32, destroy: u64, data: u64) -> u64 = "gdk_pixbuf_new_from_data"
+    fn from_image(s: u64, x: i32, y: i32, w: i32, h: i32) -> u64 = "gdk_pixbuf_get_from_surface"
+    fn pixels(p: u64) -> u64 = "gdk_pixbuf_read_pixels"
+    fn stride(p: u64) -> i32 = "gdk_pixbuf_get_rowstride"
+    fn width(p: u64) -> i32 = "gdk_pixbuf_get_width"
+    fn height(p: u64) -> i32 = "gdk_pixbuf_get_height"
+    fn alpha(p: u64, use_color: i32, r: u8, g: u8, b: u8) -> u64 = "gdk_pixbuf_add_alpha"
+    fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn layout(c: u64) -> u64 = "pango_cairo_create_layout"
+    fn show(c: u64, l: u64) = "pango_cairo_show_layout"
+    fn font() -> u64 = "pango_font_description_new"
+    fn family(f: u64, @ptr name: [u8]) = "pango_font_description_set_family"
+    fn weight(f: u64, weight: i32) = "pango_font_description_set_weight"
+    fn size(f: u64, size: f64) = "pango_font_description_set_absolute_size"
+    fn free_font(f: u64) = "pango_font_description_free"
+    fn set_font(l: u64, f: u64) = "pango_layout_set_font_description"
+    fn text(l: u64, @ptr s: [u8], n: i32) = "pango_layout_set_text"
+    fn ellipsize(l: u64, mode: i32) = "pango_layout_set_ellipsize"
+    fn max_width(l: u64, width: i32) = "pango_layout_set_width"
+    fn measure(l: u64, mut w: i32, mut h: i32) = "pango_layout_get_pixel_size"
+    fn clipboard(atom: u64) -> u64 = "gtk_clipboard_get"
+    fn atom(name: std.ffi.CStr) -> u64 = "gdk_atom_intern_static_string"
+    fn copy_image(cb: u64, p: u64) = "gtk_clipboard_set_image"
+    fn paste_image(cb: u64) -> u64 = "gtk_clipboard_wait_for_image"
+    fn duplicate(p: u64) -> u64 = "gdk_pixbuf_copy"
+    fn icon(w: u64, p: u64) = "gtk_window_set_icon"
+}
+
+pub bundle Graphics = { Draw, Gtk, Cairo }
+
+const BASE: u32 = 0x191b1e
+const PANEL: u32 = 0x292c31
+const INSET: u32 = 0x202327
+const EDGE: u32 = 0x40444b
+const TEXT: u32 = 0xecf0f5
+const MUTED: u32 = 0xadb4bf
+const BLUE: u32 = 0x377bfa
+const LIGHT: u32 = 0x8dbbff
+const HOVER: u32 = 0x3c4149
+const ACTIVE: u32 = 0x334c71
+
+@derive(Copy)
+struct Canvas { c: u64, layout: u64, font: u64 }
+
+fn Canvas.new(s: u64) -> Canvas needs { Graphics } {
+    let c = Cairo.create(s)
+    let layout = Draw.layout(c)
+    let font = Draw.font()
+    Draw.family(font, "Sans\0")
+    Draw.ellipsize(layout, 3)
+    Draw.cap(c, 1)
+    Draw.join(c, 1)
+    Canvas { c, layout, font }
+}
+
+fn Canvas.close(v: Canvas) needs { Graphics } {
+    Draw.free_font(v.font)
+    Gtk.unref(v.layout)
+    Cairo.destroy(v.c)
+}
+
+fn Canvas.ink(v: Canvas, color: u32) needs { Cairo } {
+    Cairo.color(v.c, ((color >> 16) & 255).to_f64()/255.0, ((color >> 8) & 255).to_f64()/255.0, (color & 255).to_f64()/255.0, 1.0)
+}
+
+fn Canvas.box(v: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) needs { Graphics } {
+    v.ink(color)
+    Draw.rectangle(v.c, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())
+    Draw.fill(v.c)
+}
+
+fn Canvas.tile(v: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) needs { Graphics } {
+    Draw.reset(v.c)
+    v.ink(color)
+    let a = x.to_f64() + 4.0
+    let b = y.to_f64() + 4.0
+    let right = (x+w).to_f64() - 4.0
+    let bottom = (y+h).to_f64() - 4.0
+    Draw.arc(v.c, right, b, 4.0, -1.571, 0.0)
+    Draw.arc(v.c, right, bottom, 4.0, 0.0, 1.571)
+    Draw.arc(v.c, a, bottom, 4.0, 1.571, 3.142)
+    Draw.arc(v.c, a, b, 4.0, 3.142, 4.713)
+    Draw.fill(v.c)
+}
+
+fn Canvas.trim(v: Canvas, x: i32, y: i32, w: i32, h: i32) needs { Draw } {
+    Draw.save(v.c)
+    Draw.rectangle(v.c, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())
+    Draw.clip(v.c)
+}
+
+fn Canvas.caption(v: Canvas, s: str, x: i32, y: i32, width: i32, color: u32, bold: bool) needs { Graphics } {
+    Draw.size(v.font, 13.0 * 1024.0)
+    Draw.weight(v.font, if bold { 650 } else { 400 })
+    Draw.set_font(v.layout, v.font)
+    Draw.max_width(v.layout, width * 1024)
+    Draw.text(v.layout, s, s.len().to_i32())
+    v.ink(color)
+    Draw.start(v.c, x.to_f64(), y.to_f64())
+    Draw.show(v.c, v.layout)
+    Draw.reset(v.c)
+}
+
+fn Canvas.text(v: Canvas, s: str, x: i32, y: i32, width: i32, color: u32) needs { Graphics } {
+    v.caption(s, x, y, width, color, false)
+}
+
+fn Canvas.checker(v: Canvas, x: i32, y: i32, w: i32, h: i32, step: i32) needs { Graphics } {
+    v.trim(x,y,w,h)
+    v.box(x,y,w,h,0xe5e6e8)
+    v.ink(0xbfc1c5)
+    for row in 0..(h/step + 1) {
+        for col in 0..(w/(2*step) + 1) {
+            Draw.rectangle(v.c, (x + (2*col + row%2)*step).to_f64(), (y + row*step).to_f64(), step.to_f64(), step.to_f64())
+        }
+        Draw.fill(v.c)
+    }
+    Draw.restore(v.c)
+}
+
+fn keep(_im: engine.Image) {}
+
+fn pixbuf(im: engine.Image) -> u64 needs { Draw } {
+    Draw.wrap(im.pixels, 0, 1, 8, im.width, im.height, im.width * 4, 0, 0)
+}
+
+// Cache a Cairo-owned copy so the GTK repaint loop never holds an image borrow.
+fn upload(s: u64, im: engine.Image, x: i32, y: i32) needs { Graphics } {
+    if im.width <= 0 || im.height <= 0 { return }
+    defer keep(im)
+    let p = pixbuf(im)
+    defer Gtk.unref(p)
+    let c = Cairo.create(s)
+    defer Cairo.destroy(c)
+    Draw.pixbuf(c, p, x.to_f64(), y.to_f64())
+    Draw.rectangle(c, x.to_f64(), y.to_f64(), im.width.to_f64(), im.height.to_f64())
+    Draw.clip(c)
+    Draw.replace(c, 1)
+    Cairo.paint(c)
+}
+
+fn read_pixels(p: u64) -> engine.Image needs { Graphics } fails { engine.EditError } {
+    let w = Draw.width(p)
+    let h = Draw.height(p)
+    if !engine.valid_size(w,h) { fail .BadSize }
+    let im = engine.Image.new(w,h)
+    let row = w.to_u64()*4
+    let stride = Draw.stride(p).to_u64()
+    let data = Draw.pixels(p)
+    for y in 0..h.to_u64() {
+        let _ = Draw.copy(mut im.pixels.slice_mut(y*row, (y+1)*row), data + stride*y, row)
+    }
+    im
+}
+
+fn copy_image(im: engine.Image) needs { Graphics } {
+    defer keep(im)
+    let p = pixbuf(im)
+    defer Gtk.unref(p)
+    let duplicate = Draw.duplicate(p)
+    defer Gtk.unref(duplicate)
+    Draw.copy_image(Draw.clipboard(Draw.atom(c"CLIPBOARD")), duplicate)
+}
+
+fn paste_image() -> engine.Image needs { Graphics } fails { engine.EditError } {
+    let p = Draw.paste_image(Draw.clipboard(Draw.atom(c"CLIPBOARD")))
+    if p == 0 { fail .BadArgument }
+    defer Gtk.unref(p)
+    let alpha = Draw.alpha(p, 0, 0, 0, 0)
+    defer Gtk.unref(alpha)
+    read_pixels(alpha)?
+}
+
+fn typeset(s: str, family: str, size: i32, color: engine.Rgba) -> engine.Image needs { Graphics } fails { engine.EditError } {
+    let temp = Cairo.image(0, 1, 1)
+    defer Cairo.destroy_image(temp)
+    let v = Canvas.new(temp)
+    defer v.close()
+    Draw.family(v.font, "$family\0")
+    Draw.size(v.font, size.to_f64() * 1024.0)
+    Draw.set_font(v.layout, v.font)
+    Draw.text(v.layout, s, s.len().to_i32())
+    let w: i32 = 0
+    let h: i32 = 0
+    Draw.measure(v.layout, mut w, mut h)
+    w += size
+    h += size
+    if !engine.valid_size(w,h) { fail .BadSize }
+    let image = Cairo.image(0,w,h)
+    defer Cairo.destroy_image(image)
+    let c = Cairo.create(image)
+    defer Cairo.destroy(c)
+    Cairo.color(c, color.r.to_f64()/255.0, color.g.to_f64()/255.0, color.b.to_f64()/255.0, color.a.to_f64()/255.0)
+    Draw.start(c, (size/2).to_f64(), (size/2).to_f64())
+    Draw.show(c, v.layout)
+    let p = Draw.from_image(image, 0, 0, w, h)
+    if p == 0 { fail .BadSize }
+    defer Gtk.unref(p)
+    read_pixels(p)?
+}
+
+// Draw the P from assets/icon.svg at native size, independent of the working directory.
+fn window_icon(parent: u64) needs { Graphics } {
+    let image = Cairo.image(0,64,64)
+    defer Cairo.destroy_image(image)
+    let v = Canvas.new(image)
+    defer v.close()
+    Draw.save(v.c)
+    Draw.scale(v.c,3.55,3.55)
+    v.tile(0,0,18,18,0x2563eb)
+    Draw.restore(v.c)
+    Draw.size(v.font,32.0*1024.0)
+    Draw.weight(v.font,600)
+    Draw.set_font(v.layout,v.font)
+    Draw.text(v.layout,"P",1)
+    let width = 0i32
+    let height = 0i32
+    Draw.measure(v.layout,mut width,mut height)
+    v.ink(0xffffff)
+    Draw.start(v.c,32.0-width.to_f64()/2.0,32.0-height.to_f64()/2.0)
+    Draw.show(v.c,v.layout)
+    let p = Draw.from_image(image,0,0,64,64)
+    if p != 0 { Draw.icon(parent,p); Gtk.unref(p) }
+}

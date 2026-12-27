@@ -1,0 +1,142 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/algo/src/blur.rs.
+// Blur kernels and separable blurs on premultiplied pixels whose edges repeat.
+namespace photobleed.engine
+
+priv fn normalized(raw: Vec<f64>) -> Vec<f32> {
+    let sum: f64 = 0.0
+    for v in raw { sum = sum + v }
+    [(v / sum).to_f32() for v in raw]
+}
+
+priv fn bell(half: i32, width: f64) -> Vec<f64> { [(-(i * i).to_f64() / (2.0 * width * width)).exp() for i in -half..half + 1] }
+
+/// Normalized weights out to three standard deviations; radii under 0.05 change nothing.
+priv fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+    if !(sigma >= 0.05) { return [1.0] }
+    normalized(bell((3.0 * sigma).ceil().to_i32(), sigma.to_f64()))
+}
+
+/// Gaussian Blur's kernel. Below radius 1 the sampling width is chosen so the variance is radius².
+priv fn gaussian_blur_kernel(radius: f32) -> Vec<f32> {
+    if !(radius >= 0.05 && radius < 1.0) { return gaussian_kernel(radius) }
+    let target = radius.to_f64() * radius.to_f64()
+    let lo = radius.to_f64()
+    let hi = lo + 1.0
+    for _ in 0i32..40 {
+        let mid = 0.5 * (lo + hi)
+        let raw = bell(3, mid)
+        let sum: f64 = 0.0
+        let spread: f64 = 0.0
+        for i in 0..raw.len() {
+            let d = i.to_f64() - 3.0
+            sum = sum + raw[i]
+            spread = spread + raw[i] * d * d
+        }
+        if spread / sum < target { lo = mid } else { hi = mid }
+    }
+    normalized(bell(3, 0.5 * (lo + hi)))
+}
+
+/// A blur measured in the reference application: weights from the middle outward, in 1/256.
+priv struct Measured { radius: f32, weights: Vec<f32> }
+
+priv fn measured_kernels() -> Vec<Measured> {
+    let wide = gaussian_kernel(3.0)
+    [
+        Measured { radius: 0.1, weights: [256.0] },
+        Measured { radius: 0.2, weights: [238.0, 9.0] },
+        Measured { radius: 0.3, weights: [184.0, 36.0] },
+        Measured { radius: 0.5, weights: [146.0, 55.0] },
+        Measured { radius: 0.7, weights: [122.0, 60.0, 7.0] },
+        Measured { radius: 1.0, weights: [96.0, 60.0, 18.0, 2.0] },
+        Measured { radius: 1.5, weights: [72.0, 52.0, 28.0, 10.0, 2.0] },
+        Measured { radius: 2.0, weights: [58.0, 43.0, 30.0, 17.0, 7.0, 2.0] },
+        Measured { radius: 2.5, weights: [44.4, 39.3, 28.3, 18.9, 10.8, 5.3, 2.2, 0.8, 0.2] },
+        Measured { radius: 3.0, weights: [wide[i] * 256.0 for i in wide.len() / 2..wide.len()] },
+    ]
+}
+
+/// The sharpening filters' blur: measured kernels mixed below radius 3, the Gaussian from there on.
+priv fn measured_kernel(radius: f32) -> Vec<f32> {
+    if !(radius < 3.0) { return gaussian_kernel(radius) }
+    let table = measured_kernels()
+    let k: u64 = 1
+    while k + 1 < table.len() && radius >= table[k].radius { k = k + 1 }
+    let near: view Measured = table[k - 1]
+    let far: view Measured = table[k]
+    let share = ((radius - near.radius) / (far.radius - near.radius)).max(0.0)
+    let reach = (if share > 0.0 { far.weights.len() } else { near.weights.len() }) - 1
+    let out: Vec<f32> = []
+    for i in 0..2 * reach + 1 {
+        let d = if i > reach { i - reach } else { reach - i }
+        let a = if d < near.weights.len() { near.weights[d] } else { 0.0 }
+        let b = if d < far.weights.len() { far.weights[d] } else { 0.0 }
+        out.push(lerp(a, b, share) / 256.0)
+    }
+    out
+}
+
+/// Widths of three box blurs that together come close to a Gaussian.
+priv fn boxes_for_gauss(sigma: f32) -> Vec<i32> {
+    let s = 12.0 * sigma * sigma
+    let wl = (s / 3.0 + 1.0).sqrt().floor().to_i32()
+    if wl % 2 == 0 { wl = wl - 1 }
+    wl = std.num.max(wl, 1)
+    let l = wl.to_f32()
+    let m = ((s - 3.0 * l * l - 12.0 * l - 9.0) / (-4.0 * l - 4.0)).round().clamp(0.0, 3.0).to_i32()
+    [if i < m { wl } else { wl + 2 } for i in 0i32..3]
+}
+
+priv fn add_px(a: Px, b: Px, k: f32) -> Px { Px { r: a.r + b.r * k, g: a.g + b.g * k, b: a.b + b.b * k, a: a.a + b.a * k } }
+
+priv fn premultiply(mut buf: Vec<Px>) {
+    for i in 0..buf.len() {
+        let p = buf[i]
+        buf[i] = Px { r: p.r * p.a, g: p.g * p.a, b: p.b * p.a, a: p.a }
+    }
+}
+
+priv fn straight(p: Px) -> Px {
+    if p.a <= 0.0000001 { return Px.clear() }
+    Px { r: p.r / p.a, g: p.g / p.a, b: p.b / p.a, a: p.a }
+}
+
+priv fn unpremultiply(mut buf: Vec<Px>) { for i in 0..buf.len() { buf[i] = straight(buf[i]) } }
+
+/// Mean over a square of 2·r + 1 pixels a side, by running sums.
+priv fn box_pass(mut buf: Vec<Px>, w: i32, h: i32, r: i32) {
+    if r <= 0 || w <= 0 || h <= 0 { return }
+    let k = 1.0 / (2 * r + 1).to_f32()
+    let line = Vec.filled<Px>(w.to_u64(), Px.clear())
+    for y in 0..h {
+        let row = y.to_u64() * w.to_u64()
+        for x in 0..w { line[x.to_u64()] = buf[row + x.to_u64()] }
+        let sum = Px.clear()
+        for d in -r..r + 1 { sum = add_px(sum, line[std.num.clamp(d, 0, w - 1).to_u64()], 1.0) }
+        for x in 0..w {
+            buf[row + x.to_u64()] = add_px(Px.clear(), sum, k)
+            sum = add_px(sum, line[std.num.min(x + r + 1, w - 1).to_u64()], 1.0)
+            sum = add_px(sum, line[std.num.max(x - r, 0).to_u64()], -1.0)
+        }
+    }
+    let from = buf.slice(0, buf.len())
+    let wide = w.to_u64()
+    let sums = Vec.filled<Px>(wide, Px.clear())
+    for d in -r..r + 1 {
+        let row = std.num.clamp(d, 0, h - 1).to_u64() * wide
+        for x in 0..wide { sums[x] = add_px(sums[x], from[row + x], 1.0) }
+    }
+    for y in 0..h {
+        let row = y.to_u64() * wide
+        let come = std.num.min(y + r + 1, h - 1).to_u64() * wide
+        let go = std.num.max(y - r, 0).to_u64() * wide
+        for x in 0..wide {
+            buf[row + x] = add_px(Px.clear(), sums[x], k)
+            sums[x] = add_px(add_px(sums[x], from[come + x], 1.0), from[go + x], -1.0)
+        }
+    }
+}
+
+priv fn box_passes(mut buf: Vec<Px>, w: i32, h: i32, boxes: Vec<i32>) { for b in boxes { box_pass(mut buf, w, h, b / 2) } }

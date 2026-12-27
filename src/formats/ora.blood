@@ -1,0 +1,92 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported from PhotoCraft 0766dece, crates/io/src/ora.rs.
+namespace photobleed.formats
+
+const ORA_XML_LIMIT: u64 = 8388608
+const ORA_DEPTH: u64 = 100
+const ORA_NODES: u64 = 8192
+
+// A conforming ORA starts with an uncompressed mimetype. Avoid opening a
+// potentially large .pcraft ZIP twice just to route it to the correct reader.
+fn is_ora(data: [u8]) -> bool {
+    if data.len() < 54 || !tag(data, 0, b"PK\x03\x04") || !tag(data, 8, b"\x00\x00") { return false }
+    if !tag(data, 26, b"\x08\x00") || !tag(data, 30, b"mimetype") { return false }
+    let extra = data[28].to_u64() + data[29].to_u64() * 256
+    tag(data, 38 + extra, b"image/openraster")
+}
+
+// Prefer standard SVG operations where available. Do not silently substitute
+// Normal when there is no equivalent in the other application's renderer.
+fn ora_op(mode: photobleed.engine.BlendMode) -> str fails { Error } {
+    match mode {
+        .Normal | .PassThrough => "svg:src-over"
+        .Multiply => "svg:multiply"
+        .Screen => "svg:screen"
+        .Overlay => "svg:overlay"
+        .Darken => "svg:darken"
+        .Lighten => "svg:lighten"
+        .ColorDodge => "svg:color-dodge"
+        .ColorBurn => "svg:color-burn"
+        .HardLight => "svg:hard-light"
+        .SoftLight => "svg:soft-light"
+        .Difference => "svg:difference"
+        .Color => "svg:color"
+        .Luminosity => "svg:luminosity"
+        .Hue => "svg:hue"
+        .Saturation => "svg:saturation"
+        .LinearDodge => "svg:plus"
+        .Dissolve => "krita:dissolve"
+        .LinearBurn => "krita:linear_burn"
+        .DarkerColor => "krita:darker color"
+        .LighterColor => "krita:lighter color"
+        .VividLight => "krita:vivid_light"
+        .LinearLight => "krita:linear light"
+        .PinLight => "krita:pin_light"
+        .HardMix => "krita:hard_mix_photoshop"
+        .Exclusion => "krita:exclusion"
+        .Subtract => "krita:subtract"
+        .Divide => "krita:divide"
+        .Reflect => "krita:reflect"
+        .Glow => "krita:glow"
+        .Negation => "krita:negation"
+        _ => fail .Unsupported("OpenRaster cannot represent the ${mode.label()} blend mode.")
+    }
+}
+
+fn ora_blend(op: str) -> photobleed.engine.BlendMode fails { Error } {
+    match op {
+        "svg:src-over" | "krita:normal" => .Normal
+        "svg:multiply" | "krita:multiply" => .Multiply
+        "svg:screen" | "krita:screen" => .Screen
+        "svg:overlay" | "krita:overlay" => .Overlay
+        "svg:darken" | "krita:darken" => .Darken
+        "svg:lighten" | "krita:lighten" => .Lighten
+        "svg:color-dodge" | "krita:dodge" => .ColorDodge
+        "svg:color-burn" | "krita:burn" => .ColorBurn
+        "svg:hard-light" | "krita:hard_light" => .HardLight
+        "svg:soft-light" | "krita:soft_light_svg" | "krita:soft_light" => .SoftLight
+        "svg:difference" | "krita:diff" => .Difference
+        "svg:color" | "krita:color" => .Color
+        "svg:luminosity" | "krita:luminize" => .Luminosity
+        "svg:hue" | "krita:hue" => .Hue
+        "svg:saturation" | "krita:saturation" => .Saturation
+        "svg:plus" | "krita:linear_dodge" | "krita:add" => .LinearDodge
+        "krita:dissolve" => .Dissolve
+        "krita:linear_burn" => .LinearBurn
+        "krita:darker color" => .DarkerColor
+        "krita:lighter color" => .LighterColor
+        "krita:vivid_light" => .VividLight
+        "krita:linear light" => .LinearLight
+        "krita:pin_light" => .PinLight
+        "krita:hard_mix_photoshop" | "krita:hard mix" => .HardMix
+        "svg:exclusion" | "krita:exclusion" => .Exclusion
+        "krita:subtract" => .Subtract
+        "krita:divide" => .Divide
+        "krita:reflect" => .Reflect
+        "krita:glow" => .Glow
+        "krita:negation" => .Negation
+        "krita:xor" => .Xor
+        _ => fail .Unsupported("unknown OpenRaster composite operation")
+    }
+}

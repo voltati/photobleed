@@ -1,0 +1,34 @@
+namespace photobleed.cli
+
+test "Commands move past an entire sibling group without adopting its children" {
+    let ed = photobleed.engine.Editor.new(move new_document(object("{\"width\":8,\"height\":6}")?)?)
+    let clip: Option<photobleed.engine.Clip> = .None
+    let a = ed.add_layer("Loose")?
+    let g = ed.add_group("Group")?
+    let b = ed.add_layer("Child")?
+    ed.set_parent(b,g)?
+    let loose = object("{\"layer\":$a}")?
+    let group = object("{\"layer\":$g}")?
+    let _ = dispatch(mut ed,mut clip,"layer.arrange.bringForward",loose)?
+    assert ed.doc.layers[3].id == a && ed.doc.layers[2].id == g && ed.doc.layers[1].parent == g
+    let _ = dispatch(mut ed,mut clip,"layer.arrange.sendBackward",loose)?
+    assert ed.doc.layers[1].id == a && ed.doc.layers[3].id == g && ed.doc.layers[2].parent == g
+    let _ = dispatch(mut ed,mut clip,"layer.arrange.sendBackward",group)?
+    assert ed.doc.layers[1].id == b && ed.doc.layers[2].id == g && ed.doc.layers[3].id == a
+    let _ = dispatch(mut ed,mut clip,"layer.arrange.bringToFront",group)?
+    assert ed.doc.layers[1].id == a && ed.doc.layers[2].id == b && ed.doc.layers[3].id == g
+}
+
+test "Arrange leaves the designated Background at the bottom" {
+    let ed = photobleed.engine.Editor.new(move new_document(object("{\"width\":8,\"height\":6}")?)?)
+    let bg = ed.doc.active
+    let a = ed.add_layer("A")?
+    let b = ed.add_layer("B")?
+    assert ed.doc.is_background(bg)
+    assert (try ed.arrange_layer(bg,.Front)).is_err()
+    let clip: Option<photobleed.engine.Clip> = .None
+    assert dispatch(mut ed,mut clip,"layer.arrange.sendToBack",object("{\"layer\":$a}")?)? == "{\"moved\":false}"
+    assert !ed.arrange_layer(a,.Lower)?
+    assert ed.arrange_layer(b,.Back)?
+    assert ed.doc.layers[0].id == bg && ed.doc.layers[1].id == b && ed.doc.layers[2].id == a
+}

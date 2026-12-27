@@ -1,0 +1,26 @@
+namespace photobleed.cli
+
+test "PhotoCraft run pairs params and supports explicit output formats" {
+    let plan = parse(["run", "--new", "{\"width\":5,\"height\":8}", "--cmd", "layer.new.layer", "--cmd", "edit.fill",
+        "--params", "{\"color\":\"#abcdef\"}", "--out=hi.jpg", "--format", "webp", "--quality", "76"])?
+    assert plan.format == "webp" && plan.output == "hi.jpg" && plan.quality == 76
+    assert !plan.steps[0].supplied && plan.steps[1].supplied
+    assert color(plan.steps[1].params, "color", "black")?.g == 205
+    assert (try parse(["run", "a", "--new", "{}", "--out", "a.png"])).is_err()
+    assert (try parse(["run", "a", "--params", "{}"])).is_err()
+    assert (try parse(["run", "a", "--cmd", "edit.fill", "--params", "[]"])).is_err()
+    assert (try parse(["convert", "a", "b", "--quality", "0"])).is_err()
+    assert (try parse(["run", "a", "--out", "--quality"])).is_err()
+}
+
+test "Parameter checks reject misspellings and preserve adjustment units" {
+    let registry = commands()
+    let plan = parse(["run", "file", "--cmd", "layer.new.layer", "--params", "{\"opacit\":1}"])?
+    assert (try validate(plan.steps[0], registry)).is_err()
+    let adj = adjustment("curves", object("{\"points\":[[0,0],[64,48],[192,212],[255,255]]}")?)?
+    assert adj is .Curves { master, .. } && master.len() == 4 && master[1].output == 48.0 / 255.0
+    assert (try filter("filter.blur.gaussianBlur", object("{\"radius\":-1}")?)).is_err()
+    let doc = new_document(object("{\"width\":8,\"height\":7,\"background\":\"#ff8833\"}")?)?
+    assert object(inspect(doc))?.get("width")?.as_u64() == .Some(8)
+    assert sample(doc, object("{\"x\":0,\"y\":1}")?)? != "null"
+}

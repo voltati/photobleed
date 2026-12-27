@@ -1,0 +1,98 @@
+// Adapted from PhotoCraft's keyboard shortcuts, tool groups and opacity keys.
+namespace photobleed
+
+fn Ui.shortcut(u: Ui, k: u32, ctrl: bool) -> Action {
+    let shift = u.shift
+    let alt = u.alt
+    if k == 0xffff || k == 0xff08 {
+        return .Command(if ctrl { "Fill background" } else if alt { "Fill foreground" } else { "Clear" })
+    }
+    if k == 0xffbf { return .Command("Rename layer…") }
+    if k == 0xff1b { return .Command("Cancel") }
+    if ctrl {
+        let cmd: str = match k {
+            97 => "Select all", 99 => if alt { "Canvas size…" } else { "Copy" },
+            100 => "Deselect", 101 => if shift { "Export…" } else { "Merge down" },
+            103 if alt => "Toggle clipping",
+            105 => if shift { "Inverse" } else if alt { "Image size…" } else { "Invert" },
+            106 => "Duplicate layer", 108 => "Levels…",
+            110 => if shift { "New layer" } else { "New…" },
+            111 => if shift { "Place image…" } else { "Open…" },
+            113 => "Quit", 115 => if shift { "Save as…" } else { "Save" },
+            116 => "Transform…", 117 => if shift { "Desaturate" } else { "Hue / saturation…" },
+            118 => "Paste", 120 => "Cut", 121 => "Redo", 122 => if shift { "Redo" } else { "Undo" },
+            45 | 0xffad => "Zoom out", 43 | 61 | 0xffab => "Zoom in",
+            48 => "Fit image", 49 => "Actual pixels", 91 => "Lower layer", 93 => "Raise layer",
+            _ => ""
+        }
+        if cmd == "" { return .None }
+        return .Command(move cmd)
+    }
+    if alt { return .None }
+    match k {
+        98 => .Tool(.Brush), 99 => .Tool(.Crop), 100 => .Command("Reset colors"),
+        101 => .Tool(.Eraser), 103 => .Tool(if shift { .Gradient } else { .Bucket }),
+        104 => .Tool(.Hand), 105 => .Tool(.Picker), 108 => .Tool(.Lasso),
+        109 => .Tool(if shift { .Oval } else { .Marquee }), 111 => .Tool(.Ellipse),
+        116 => .Tool(.Type), 117 => .Tool(if shift { .Line } else { .Box }),
+        118 => .Tool(.Move), 119 => .Tool(.Wand), 120 => .Command("Swap colors"), 122 => .Tool(.Zoom),
+        91 => .Command("Smaller brush"), 93 => .Command("Larger brush"),
+        0xff51 => .Command("Nudge left"), 0xff52 => .Command("Nudge up"),
+        0xff53 => .Command("Nudge right"), 0xff54 => .Command("Nudge down"),
+        _ => .None
+    }
+}
+
+fn Ui.change_color(mut u: Ui, hue: bool) {
+    if hue {
+        u.hue = ((u.y-118).to_f64()/115.0).clamp(0.0,1.0)
+    } else {
+        u.sat = ((u.x-u.view.w+SIDE-13).to_f64()/204.0).clamp(0.0,1.0)
+        u.value = (1.0-(u.y-118).to_f64()/115.0).clamp(0.0,1.0)
+    }
+    u.foreground = tone(spectrum(u.hue),u.sat,u.value)
+}
+
+fn Ui.configure(mut u: Ui, parent: u64, cmd: str, width: i32, height: i32) -> bool needs { Dialogs } {
+    match cmd {
+        "Fit image" | "Actual pixels" => u.view.center(width,height,cmd == "Fit image")
+        "Zoom in" | "Zoom out" => {
+            let x = u.view.cx()
+            let y = u.view.cy()
+            u.view.magnify(x,y,if cmd == "Zoom in" { 1.25 } else { 0.8 })
+        }
+        "Swap colors" => {
+            let c = u.foreground
+            u.set_color(u.background)
+            u.background = c
+        }
+        "Reset colors" => {
+            u.set_color(engine.Rgba.black())
+            u.background = engine.Rgba.white()
+        }
+        "Brush settings" => {
+            let fields = [field("Size in pixels",u.size,1,2048),field("Hardness %",u.hardness,0,100),field("Opacity %",u.opacity,1,100),field("Flow %",u.flow,1,100)]
+            if numbers(parent,cmd,fields) is .Some(n) {
+                u.size = n[0]
+                u.hardness = n[1]
+                u.opacity = n[2]
+                u.flow = n[3]
+            }
+        }
+        "Tolerance" => {
+            if numbers(parent,cmd,[field("Tolerance",u.tolerance,0,255)]) is .Some(n) { u.tolerance = n[0] }
+        }
+        "Type size" => {
+            if numbers(parent,cmd,[field("Size in pixels",u.type_size,1,2048)]) is .Some(n) { u.type_size = n[0] }
+        }
+        "Font family" => {
+            if prompt(parent,cmd,u.font) is .Some(name) { u.font = name.clone() }
+        }
+        "Toggle fill" => u.outline = !u.outline
+        "Gradient style" => u.radial = !u.radial
+        "Smaller brush" => u.size = std.num.max(1,u.size-std.num.max(1,u.size/8))
+        "Larger brush" => u.size = std.num.min(2048,u.size+std.num.max(1,u.size/8))
+        _ => return false
+    }
+    true
+}

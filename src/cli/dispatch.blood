@@ -1,0 +1,173 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.cli
+
+fn layer_id(d: photobleed.engine.Document, p: std.json.Value, select: bool) -> u64 fails { Problem } {
+    let v = if select && !has(p, "layer") { p.get_view("name") } else { p.get_view("layer") }
+    if v is .Some(target) {
+        if target.as_u64() is .Some(id) && d.index_of(id).is_some() { return id }
+        if target.as_str() is .Some(name) {
+            let found = 0u64
+            for l in d.layers {
+                if l.name == name {
+                    if found != 0 { fail .Invalid("Ambiguous layer name. Supply its numeric ID.") }
+                    found = l.id
+                }
+            }
+            if found != 0 { return found }
+        }
+        fail .Invalid("Layer not found.")
+    }
+    if select { fail .Invalid("Missing layer name or ID.") }
+    d.active
+}
+
+priv fn properties(mut ed: photobleed.engine.Editor, id: u64, p: std.json.Value, group: bool)
+    fails { Problem, photobleed.engine.EditError } {
+    if has(p, "name") { ed.rename_layer(id, string(p, "name", "")?)? }
+    if has(p, "visible") { ed.set_visible(id, boolean(p, "visible", true)?)? }
+    if has(p, "opacity") {
+        let scale = if group { 100.0f32 } else { 1.0f32 }
+        ed.set_opacity(id, number(p, "opacity", scale, 0.0, scale)? / scale)?
+    }
+    if has(p, "fill") { ed.set_fill(id, number(p, "fill", 1.0, 0.0, 1.0)?)? }
+    if has(p, "blend") { ed.set_blend(id, blend(p, "blend")?)? }
+    if has(p, "mode") { ed.set_blend(id, blend(p, "mode")?)? }
+    if has(p, "clipped") { ed.set_clipped(id, boolean(p, "clipped", false)?)? }
+    if has(p, "clipToPrevious") { ed.set_clipped(id, boolean(p, "clipToPrevious", false)?)? }
+    if has(p, "locked") { ed.set_locked(id, boolean(p, "locked", false)?)? }
+}
+
+priv fn layer_result(id: u64) -> str { "{\"layer\":$id}" }
+
+fn dispatch(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, id: str, p: std.json.Value)
+    -> str fails { Problem, photobleed.engine.EditError } {
+    if id == "edit.undo" { ed.undo()?; return "null" }
+    if id == "edit.redo" { ed.redo()?; return "null" }
+    // One undo step for every successful command, including an initial
+    // layer plus its properties. A malformed command must leave the session
+    // unchanged and keep the redo stack.
+    ed.begin_step(id)
+    let result = try { apply(mut ed, mut clipboard, id, p)? } catch {
+        Problem.Invalid(why) => { ed.cancel_step(); fail Problem.Invalid(why.clone()) }
+        Problem.Usage(why) => { ed.cancel_step(); fail Problem.Usage(why.clone()) }
+        e => { ed.cancel_step(); fail e }
+    }
+    ed.end_step()
+    result
+}
+
+priv fn apply(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, id: str, p: std.json.Value)
+    -> str fails { Problem, photobleed.engine.EditError } {
+    if (try std.text.strip_prefix(id, "image.adjustments.")) is .Ok(key) {
+        ed.adjust(adjustment(key, p)?)?
+        return "null"
+    }
+    if (try std.text.strip_prefix(id, "layer.newAdjustmentLayer.")) is .Ok(key) {
+        let a = adjustment(key, p)?
+        let name = string(p, "name", a.name())?
+        let added = ed.add_adjustment(name, move a)?
+        properties(mut ed, added, p, false)?
+        return layer_result(added)
+    }
+    if std.text.starts_with(id, "filter.") {
+        ed.filter(filter(id, p)?)?
+        return "null"
+    }
+    let target = layer_id(ed.doc, p, id == "layer.select")?
+    match id {
+        "document.inspect" => return inspect(ed.doc)
+        "document.pixel" | "document.sampleColor" => return sample(ed.doc, p)?
+        "edit.clear" => ed.clear()?
+        "edit.copy" => clipboard = .Some(move ed.copy_selection()?)
+        "edit.cut" => clipboard = .Some(move ed.cut_selection()?)
+        "edit.paste" => {
+            if clipboard is .Some(c) {
+                let clip = photobleed.engine.Clip { image: move c.image.duplicate(), x: c.x, y: c.y }
+                return layer_result(ed.paste("Pasted", move clip)?)
+            }
+            fail Problem.Invalid("Copy or cut pixels before pasting.")
+        }
+        "edit.fill" => {
+            let contents = string(p, "contents", "color")?
+            let c = if contents == "color" { color(p, "color", "black")? } else { rgba(contents)? }
+            ed.fill(c, number(p, "opacity", 100.0, 0.0, 100.0)? / 100.0, blend(p, "mode")?)?
+            return "{\"contents\":${std.json.encode(contents)}}"
+        }
+        "layer.new.layer" | "layer.new.group" => {
+            let group = id == "layer.new.group"
+            let added = if group { ed.add_group(string(p, "name", "Group")?)? } else { ed.add_layer(string(p, "name", "Layer")?)? }
+            properties(mut ed, added, p, group)?
+            return layer_result(added)
+        }
+        "layer.groupLayers" | "layer.new.groupFromLayers" => {
+            ed.select_layer(target)?
+            let group = ed.add_group(string(p, "name", "Group")?)?
+            ed.set_parent(target, group)?
+            properties(mut ed, group, p, true)?
+            return layer_result(group)
+        }
+        "layer.ungroupLayers" => ungroup(mut ed, target)?
+        "layer.arrange.bringForward" | "layer.arrange.sendBackward" | "layer.arrange.bringToFront" | "layer.arrange.sendToBack" => {
+            let move_to: photobleed.engine.StackMove = match id {
+                "layer.arrange.bringForward" => .Raise
+                "layer.arrange.sendBackward" => .Lower
+                "layer.arrange.bringToFront" => .Front
+                _ => .Back
+            }
+            if !ed.arrange_layer(target, move_to)? { return "{\"moved\":false}" }
+        }
+        "layer.duplicate" => {
+            let added = ed.duplicate_layer(target)?
+            if has(p, "name") { ed.rename_layer(added, string(p, "name", "")?)? }
+            return layer_result(added)
+        }
+        "layer.delete" => ed.delete_layer(target)?
+        "layer.select" => ed.select_layer(target)?
+        "layer.setProps" => properties(mut ed, target, p, false)?
+        "layer.translate" => ed.move_layer(target, coord(p, "dx")?, coord(p, "dy")?)?
+        "layer.mergeDown" => ed.merge_down(target)?
+        "layer.mergeVisible" => ed.merge_visible()?
+        "layer.flattenImage" => ed.flatten()?
+        "layer.layerMask.revealSelection" | "layer.layerMask.hideSelection" => {
+            if ed.doc.selection.is_none() { fail Problem.Invalid("Missing selection.") }
+            ed.add_mask(target)?
+            if id == "layer.layerMask.hideSelection" { ed.invert_mask(target)? }
+        }
+        "layer.layerMask.revealAll" | "layer.layerMask.hideAll" => {
+            ed.set_mask_all(target, id == "layer.layerMask.revealAll")?
+        }
+        "layer.layerMask.delete" => ed.delete_mask(target)?
+        "layer.layerMask.apply" => ed.apply_mask(target)?
+        "layer.layerMask.enabled" => {
+            let i = ed.doc.index_of(target) ?? fail Problem.Invalid("Missing layer.")
+            let enabled = boolean(p, "enabled", !ed.doc.layers[i].mask_enabled)?
+            ed.set_mask_enabled(target, enabled)?
+        }
+        "paint.stroke" => stroke(mut ed, p)?
+        "paint.gradient" => gradient(mut ed, p)?
+        "paint.bucket" => ed.bucket(coord(p, "x")?, coord(p, "y")?, color(p, "color", "black")?,
+            integer(p, "tolerance", 32, 0, 255)?, boolean(p, "contiguous", true)?)?
+        "shape.create" => shape(mut ed, p)?
+        _ => {
+            if std.text.starts_with(id, "select.") { select(mut ed, id, p)? }
+            else { transform(mut ed, id, target, p)? }
+        }
+    }
+    "null"
+}
+
+priv fn ungroup(mut ed: photobleed.engine.Editor, target: u64) fails { Problem, photobleed.engine.EditError } {
+    let i = ed.doc.index_of(target) ?? fail Problem.Invalid("Layer not found.")
+    if !ed.doc.layers[i].is_group() { fail Problem.Invalid("Expected a group.") }
+    let parent = ed.doc.layers[i].parent
+    let children = [l.id for l in ed.doc.layers if l.parent == target]
+    for child in children {
+        ed.set_parent(child, parent)?
+        let group = ed.doc.index_of(target) ?? fail Problem.Invalid("Missing group.")
+        let count = 0u64
+        for l in ed.doc.layers { if ed.doc.is_inside(l.id, child) { count += 1 } }
+        if count > 0 { ed.reorder_layer(child, group + count - 1)? }
+    }
+    ed.delete_layer(target)?
+}

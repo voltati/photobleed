@@ -1,0 +1,534 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// The editor and its undo history. An entry holds what an operation replaced: layer settings,
+// and the changed pixels as small patches. Undoing swaps it with the present, which gives the redo entry.
+namespace photobleed.engine
+
+/// Undo steps kept.
+pub const HISTORY_STEPS: u64 = 100
+/// Replaced pixel bytes kept; the oldest steps go first, but never the last one.
+pub const HISTORY_BYTES: u64 = 805306368
+
+priv const PATCH_W: i32 = 128
+priv const PATCH_H: i32 = 64
+
+/// Which pixels a stored plane belongs to.
+@derive(Copy, Eq)
+priv enum PlaneKind { Pixels, LayerMask, Selection }
+
+priv enum PlaneData {
+    Pixels { image: Image },
+    Cover { mask: Option<Mask> },
+    /// Bytes under `rect`, in the plane's own coordinates.
+    Patch { rect: Rect, bytes: Vec<u8> },
+}
+
+priv struct Plane { layer: u64, kind: PlaneKind, data: PlaneData }
+
+/// Everything about the document but its pixels.
+priv struct Shell { width: i32, height: i32, dpi: f32, active: u64, layers: Vec<Layer> }
+
+priv struct Entry { label: str, shell: Shell, planes: Vec<Plane> }
+
+/// One undo step: the entries of its operations, to be swapped in from the last to the first.
+priv struct Step { label: str, entries: Vec<Entry> }
+
+/// Where [Editor.begin_step] was called.
+priv struct Mark { label: str, entries: u64, active: u64 }
+
+/// A document being edited. Every editing method is one undo step,
+/// unless [Editor.begin_step] joins several.
+pub struct Editor {
+    pub doc: Document,
+    /// The current background swatch is a tool setting, independent of history.
+    pub paper: Rgba,
+    /// Goes up with every visible change.
+    pub revision: u64,
+    priv undo_steps: Vec<Step>,
+    priv redo_steps: Vec<Step>,
+    /// The joined steps under way, the outermost first, and what they replaced so far.
+    priv marks: Vec<Mark>,
+    priv joined: Vec<Entry>,
+    /// The operation under way.
+    priv open: Option<Entry>,
+    /// What it replaced so far.
+    priv saved: Vec<Plane>,
+    priv dirty: Option<Rect>,
+    priv painting: Option<Stroke>,
+}
+
+/// Masks of another size than the document are fitted to it, and far positions are brought within reach.
+pub fn Editor.new(move doc: Document) -> Editor {
+    let canvas = doc.rect()
+    for i in 0..doc.layers.len() {
+        doc.layers[i].x = coord(doc.layers[i].x)
+        doc.layers[i].y = coord(doc.layers[i].y)
+        let held: Option<Mask> = std.mem.replace(mut doc.layers[i].mask, .None)
+        doc.layers[i].mask = fitted(move held, canvas, 255)
+    }
+    let held: Option<Mask> = std.mem.replace(mut doc.selection, .None)
+    doc.selection = fitted(move held, canvas, 0)
+    Editor { doc: move doc, paper: Rgba.white(), revision: 0, undo_steps: [], redo_steps: [], marks: [], joined: [], open: .None, saved: [], dirty: .None, painting: .None }
+}
+
+priv fn fitted(move held: Option<Mask>, canvas: Rect, outside: u8) -> Option<Mask> {
+    match move held {
+        .Some(m) => if m.width == canvas.w && m.height == canvas.h { .Some(move m.checked()) } else { .Some(m.cropped(canvas, outside)) },
+        .None => .None,
+    }
+}
+
+pub fn Editor.can_undo(ed: Editor) -> bool { ed.undo_steps.len() > 0 || ed.painting is .Some(_) }
+pub fn Editor.can_redo(ed: Editor) -> bool { ed.redo_steps.len() > 0 }
+
+/// Oldest first, the undone steps last.
+pub fn Editor.history_labels(ed: Editor) -> Vec<str> {
+    let out = [e.label.clone() for e in ed.undo_steps]
+    let i = ed.redo_steps.len()
+    while i > 0 {
+        i = i - 1
+        out.push(ed.redo_steps[i].label.clone())
+    }
+    out
+}
+
+/// How many of the labels are done.
+pub fn Editor.history_position(ed: Editor) -> u64 { ed.undo_steps.len() }
+
+/// The document area to redraw since the last call; `.None` when nothing changed.
+pub fn Editor.take_dirty(mut ed: Editor) -> Option<Rect> {
+    let r = ed.dirty
+    ed.dirty = .None
+    r
+}
+
+/// Fails with `BadArgument` in a joined step that has changed something, as do redo and go_to_history.
+pub fn Editor.undo(mut ed: Editor) fails { EditError } {
+    ed.end_stroke()
+    if ed.joined.len() > 0 { fail EditError.BadArgument }
+    let s = ed.undo_steps.pop() ?? fail EditError.NothingToUndo
+    let back = ed.swap_step(move s)
+    ed.redo_steps.push(move back)
+}
+
+pub fn Editor.redo(mut ed: Editor) fails { EditError } {
+    ed.end_stroke()
+    if ed.joined.len() > 0 { fail EditError.BadArgument }
+    let s = ed.redo_steps.pop() ?? fail EditError.NothingToRedo
+    let back = ed.swap_step(move s)
+    ed.undo_steps.push(move back)
+}
+
+fn Editor.swap_step(mut ed: Editor, move s: Step) -> Step {
+    let back: Vec<Entry> = []
+    while s.entries.len() > 0 {
+        let e = s.entries.pop() ?? break
+        back.push(ed.swap_entry(move e))
+    }
+    Step { label: s.label.clone(), entries: move back }
+}
+
+/// Joins the edits up to the matching [Editor.end_step] in one undo step named `label`.
+/// May be nested: the outermost call makes the step, an inner one can still be cancelled alone.
+pub fn Editor.begin_step(mut ed: Editor, label: str) {
+    ed.end_stroke()
+    ed.marks.push(Mark { label: label.clone(), entries: ed.joined.len(), active: ed.doc.active })
+}
+
+/// Ends the step. Nothing is recorded, and nothing to redo is lost, when nothing changed.
+pub fn Editor.end_step(mut ed: Editor) {
+    ed.end_stroke()
+    let m = ed.marks.pop() ?? return
+    if ed.marks.len() > 0 || ed.joined.len() == 0 { return }
+    let all: Vec<Entry> = std.mem.replace(mut ed.joined, [])
+    ed.record(move Step { label: m.label.clone(), entries: move all })
+}
+
+/// Takes back every edit since the matching [Editor.begin_step] and ends the step.
+/// The history is as before it, with all there was to redo.
+pub fn Editor.cancel_step(mut ed: Editor) {
+    ed.end_stroke()
+    let m = ed.marks.pop() ?? return
+    while ed.joined.len() > m.entries {
+        let e = ed.joined.pop() ?? break
+        let _ = ed.swap_entry(move e)
+    }
+    if ed.doc.index_of(m.active) is .Some(_) || m.active == 0 { ed.doc.active = m.active }
+}
+
+fn Editor.record(mut ed: Editor, move s: Step) {
+    ed.redo_steps.clear()
+    ed.undo_steps.push(move s)
+    ed.trim_history()
+}
+
+/// Steps back or forward until `position` steps are done.
+pub fn Editor.go_to_history(mut ed: Editor, position: u64) fails { EditError } {
+    ed.end_stroke()
+    if ed.joined.len() > 0 { fail EditError.BadArgument }
+    if position > ed.undo_steps.len() + ed.redo_steps.len() { fail EditError.BadArgument }
+    while ed.undo_steps.len() > position { ed.undo()? }
+    while ed.undo_steps.len() < position { ed.redo()? }
+}
+
+/// Forgets every step, as after opening a file. A joined step under way can still be cancelled.
+pub fn Editor.clear_history(mut ed: Editor) {
+    ed.end_stroke()
+    ed.undo_steps.clear()
+    ed.redo_steps.clear()
+}
+
+fn Editor.touch(mut ed: Editor, r: Rect) {
+    ed.revision = ed.revision + 1
+    let part = r.intersect(ed.doc.rect())
+    ed.dirty = if ed.dirty is .Some(d) { .Some(d.union(part)) } else { .Some(part) }
+}
+
+/// The layer's settings with no pixels and no mask.
+priv fn layer_shell(l: Layer) -> Layer {
+    Layer {
+        id: l.id, name: l.name.clone(), kind: l.kind.clone(), parent: l.parent, x: l.x, y: l.y, image: Image.new(0, 0),
+        mask: .None, mask_enabled: l.mask_enabled, visible: l.visible, locked: l.locked, background: l.background, clipped: l.clipped,
+        opacity: l.opacity, fill: l.fill, blend: l.blend,
+    }
+}
+
+priv fn shell_of(d: Document) -> Shell {
+    Shell { width: d.width, height: d.height, dpi: d.dpi, active: d.active, layers: [layer_shell(l) for l in d.layers] }
+}
+
+priv fn same_settings(a: Layer, b: Layer) -> bool {
+    a.id == b.id && a.name == b.name && a.parent == b.parent && a.x == b.x && a.y == b.y && a.mask_enabled == b.mask_enabled
+        && a.visible == b.visible && a.locked == b.locked && a.background == b.background && a.clipped == b.clipped && a.opacity == b.opacity && a.fill == b.fill
+        && a.blend == b.blend
+}
+
+/// Adjustment layers always count as changed when `adjustments` is true.
+priv fn same_shell(s: Shell, d: Document, adjustments: bool) -> bool {
+    if s.width != d.width || s.height != d.height || s.dpi != d.dpi || s.layers.len() != d.layers.len() { return false }
+    for i in 0..s.layers.len() {
+        let a: view Layer = s.layers[i]
+        let b: view Layer = d.layers[i]
+        if !same_settings(a, b) || (adjustments && a.kind is .Adjustment(_)) { return false }
+    }
+    true
+}
+
+/// Starts an operation: remembers the settings. Pixels are remembered by the save_ functions.
+fn Editor.begin(mut ed: Editor, label: str) {
+    ed.end_stroke()
+    ed.saved = []
+    ed.open = .Some(Entry { label: label.clone(), shell: shell_of(ed.doc), planes: [] })
+}
+
+fn Editor.keep(mut ed: Editor, move p: Plane) { ed.saved.push(move p) }
+
+/// Ends the operation under way and returns what it replaced.
+fn Editor.close_entry(mut ed: Editor) -> Option<Entry> {
+    let taken: Option<Entry> = std.mem.replace(mut ed.open, .None)
+    match move taken {
+        .Some(e) => {
+            e.planes = std.mem.replace(mut ed.saved, [])
+            .Some(move e)
+        },
+        .None => .None,
+    }
+}
+
+/// Remembers the layer's pixels before they change in place.
+fn Editor.save_image(mut ed: Editor, i: u64) {
+    let p = Plane { layer: ed.doc.layers[i].id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(ed.doc.layers[i].image.duplicate()) }
+    ed.keep(move p)
+}
+
+/// Puts a new image in the layer and remembers the old one.
+fn Editor.swap_image(mut ed: Editor, i: u64, move im: Image) {
+    let old = std.mem.replace(mut ed.doc.layers[i].image, move im)
+    let id = ed.doc.layers[i].id
+    ed.keep(move Plane { layer: id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(move old) })
+}
+
+fn Editor.swap_mask(mut ed: Editor, i: u64, move m: Option<Mask>) {
+    let old = std.mem.replace(mut ed.doc.layers[i].mask, move m)
+    let id = ed.doc.layers[i].id
+    ed.keep(move Plane { layer: id, kind: PlaneKind.LayerMask, data: PlaneData.Cover(move old) })
+}
+
+fn Editor.swap_selection(mut ed: Editor, move m: Option<Mask>) {
+    let old = std.mem.replace(mut ed.doc.selection, move m)
+    ed.keep(move Plane { layer: 0, kind: PlaneKind.Selection, data: PlaneData.Cover(move old) })
+}
+
+/// Remembers a layer that left the document.
+fn Editor.keep_layer(mut ed: Editor, move l: Layer) {
+    let id = l.id
+    let im = std.mem.replace(mut l.image, move Image.new(0, 0))
+    let m: Option<Mask> = std.mem.replace(mut l.mask, .None)
+    ed.keep(move Plane { layer: id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(move im) })
+    ed.keep(move Plane { layer: id, kind: PlaneKind.LayerMask, data: PlaneData.Cover(move m) })
+}
+
+/// Ends the operation. Nothing is recorded when nothing changed.
+fn Editor.commit(mut ed: Editor) { ed.finish(false) }
+
+/// [Editor.commit] for operations that change an adjustment layer's settings.
+fn Editor.commit_adjustment(mut ed: Editor) { ed.finish(true) }
+
+fn Editor.finish(mut ed: Editor, adjustments: bool) {
+    let taken = ed.close_entry()
+    if move taken is .Some(e) {
+        let settled = same_shell(e.shell, ed.doc, adjustments)
+        let area = Rect.new(0, 0, 0, 0)
+        let planes: Vec<Plane> = []
+        for p in move e.planes { area = area.union(pack_plane(ed.doc, move p, mut planes)) }
+        if settled && planes.len() == 0 {
+            // Making another layer active is no step of its own.
+            return
+        }
+        ed.touch(if settled { area } else { ed.doc.rect().union(Rect.new(0, 0, e.shell.width, e.shell.height)) })
+        let label = e.label.clone()
+        let made = Entry { label: label.clone(), shell: move e.shell, planes: move planes }
+        if ed.marks.len() > 0 { ed.joined.push(move made) } else { ed.record(move Step { label: move label, entries: [move made] }) }
+    }
+}
+
+priv fn plane_bytes(p: Plane) -> u64 {
+    match p.data {
+        .Pixels { image: im } => im.pixels.len(),
+        .Cover { mask: m } => if m is .Some(k) { k.data.len() + (if k.beyond is .Some(p) { p.data.len() } else { 0 }) } else { 0 },
+        .Patch { bytes: b, .. } => b.len(),
+    }
+}
+
+fn Editor.trim_history(mut ed: Editor) {
+    let bytes: u64 = 0
+    let keep: u64 = 0
+    let i = ed.undo_steps.len()
+    while i > 0 && keep < HISTORY_STEPS {
+        i = i - 1
+        for e in ed.undo_steps[i].entries { for p in e.planes { bytes = bytes + plane_bytes(p) } }
+        if bytes > HISTORY_BYTES && keep > 0 { break }
+        keep = keep + 1
+    }
+    let drop = ed.undo_steps.len() - keep
+    if drop == 0 { return }
+    let all: Vec<Step> = std.mem.replace(mut ed.undo_steps, [])
+    let k: u64 = 0
+    for s in move all {
+        if k >= drop { ed.undo_steps.push(move s) }
+        k = k + 1
+    }
+}
+
+/// Cuts a remembered plane down to the patches that differ from the present one and
+/// returns the document area they cover. Planes of another size stay whole.
+priv fn pack_plane(d: Document, move p: Plane, mut out: Vec<Plane>) -> Rect {
+    let i = d.index_of(p.layer) ?? d.layers.len()
+    let layer = p.layer
+    let kind = p.kind
+    match move p.data {
+        .Pixels { image: old } => {
+            if i < d.layers.len() {
+                let now: view Image = d.layers[i].image
+                if now.width == old.width && now.height == old.height {
+                    let changed = changed_tiles(old.pixels, now.pixels, now.width, now.height, 4)
+                    let r = around(changed)
+                    if mostly(changed, now.width, now.height) {
+                        out.push(Plane { layer: layer, kind: kind, data: PlaneData.Pixels(move old) })
+                    } else { cut_patches(old.pixels, now.width, 4, changed, layer, kind, mut out) }
+                    return if r.is_empty() { r } else { Rect.new(coord(r.x) + coord(d.layers[i].x), coord(r.y) + coord(d.layers[i].y), r.w, r.h) }
+                }
+            }
+            out.push(Plane { layer: layer, kind: kind, data: PlaneData.Pixels(move old) })
+            d.rect()
+        },
+        .Cover { mask: old } => {
+            if old is .Some(m) {
+                if kind == PlaneKind.Selection {
+                    if d.selection is .Some(now) {
+                        if now.same_frame(m) { return pack_bytes(m.data, now.data, m.width, m.height, 1, layer, kind, mut out) }
+                    }
+                } else if i < d.layers.len() {
+                    if d.layers[i].mask is .Some(now) {
+                        if now.same_frame(m) { return pack_bytes(m.data, now.data, m.width, m.height, 1, layer, kind, mut out) }
+                    }
+                }
+            } else if kind == PlaneKind.Selection && d.selection is .None {
+                return Rect.new(0, 0, 0, 0)
+            }
+            out.push(Plane { layer: layer, kind: kind, data: PlaneData.Cover(move old) })
+            d.rect()
+        },
+        .Patch { rect: r, bytes: b } => {
+            out.push(Plane { layer: layer, kind: kind, data: PlaneData.Patch { rect: r, bytes: move b } })
+            if kind == PlaneKind.Pixels && i < d.layers.len() {
+                Rect.new(r.x + coord(d.layers[i].x), r.y + coord(d.layers[i].y), r.w, r.h)
+            } else { r }
+        },
+    }
+}
+
+/// Adds a patch of `old` for every tile that differs from `now`; returns the area they cover.
+priv fn pack_bytes(old: Vec<u8>, now: Vec<u8>, w: i32, h: i32, size: i32, layer: u64, kind: PlaneKind, mut out: Vec<Plane>) -> Rect {
+    let changed = changed_tiles(old, now, w, h, size)
+    cut_patches(old, w, size, changed, layer, kind, mut out)
+    around(changed)
+}
+
+/// The tiles in which two planes of one size differ.
+priv fn changed_tiles(old: Vec<u8>, now: Vec<u8>, w: i32, h: i32, size: i32) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let y: i32 = 0
+    while y < h {
+        let x: i32 = 0
+        while x < w {
+            let r = Rect.new(x, y, std.num.min(PATCH_W, w - x), std.num.min(PATCH_H, h - y))
+            if differs(old, now, w, size, r) { out.push(r) }
+            x = x + PATCH_W
+        }
+        y = y + PATCH_H
+    }
+    out
+}
+
+priv fn around(tiles: Vec<Rect>) -> Rect {
+    let area = Rect.new(0, 0, 0, 0)
+    for r in tiles { area = area.union(r) }
+    area
+}
+
+/// A plane that changed in nine tenths of its area or more is kept whole. That takes no copy, and
+/// undo only exchanges the two. Below that, patches leave the history limit room for more steps.
+priv fn mostly(tiles: Vec<Rect>, w: i32, h: i32) -> bool {
+    let n: u64 = 0
+    for r in tiles { n = n + r.w.to_u64() * r.h.to_u64() }
+    n > 0 && n * 10 >= w.to_u64() * h.to_u64() * 9
+}
+
+priv fn cut_patches(old: Vec<u8>, w: i32, size: i32, tiles: Vec<Rect>, layer: u64, kind: PlaneKind, mut out: Vec<Plane>) {
+    for r in tiles { out.push(Plane { layer: layer, kind: kind, data: PlaneData.Patch { rect: r, bytes: cut_bytes(old, w, size, r) } }) }
+}
+
+priv fn differs(a: Vec<u8>, b: Vec<u8>, w: i32, size: i32, r: Rect) -> bool {
+    let n = (r.w * size).to_u64()
+    for y in r.y..r.y + r.h {
+        let i = (y.to_u64() * w.to_u64() + r.x.to_u64()) * size.to_u64()
+        if a[i..i + n] != b[i..i + n] { return true }
+    }
+    false
+}
+
+priv fn cut_bytes(from: Vec<u8>, w: i32, size: i32, r: Rect) -> Vec<u8> {
+    let n = (r.w * size).to_u64()
+    let out = Vec.filled<u8>(n * r.h.to_u64(), 0)
+    for row in 0..r.h {
+        let i = ((r.y + row).to_u64() * w.to_u64() + r.x.to_u64()) * size.to_u64()
+        copy_bytes(mut out, row.to_u64() * n, from, i, n)
+    }
+    out
+}
+
+/// Exchanges the patch with the plane's bytes.
+priv fn swap_bytes(mut plane: Vec<u8>, w: i32, size: i32, r: Rect, mut bytes: Vec<u8>) {
+    let n = (r.w * size).to_u64()
+    let held: Vec<u8> = Vec.filled<u8>(n, 0)
+    for row in 0..r.h {
+        let i = ((r.y + row).to_u64() * w.to_u64() + r.x.to_u64()) * size.to_u64()
+        let k = row.to_u64() * n
+        copy_bytes(mut held, 0, plane, i, n)
+        copy_bytes(mut plane, i, bytes, k, n)
+        copy_bytes(mut bytes, k, held, 0, n)
+    }
+}
+
+priv fn swap_mask_bytes(move held: Option<Mask>, r: Rect, mut bytes: Vec<u8>) -> Option<Mask> {
+    match move held {
+        .Some(m) => {
+            swap_bytes(mut m.data, m.width, 1, r, mut bytes)
+            .Some(move m)
+        },
+        .None => .None,
+    }
+}
+
+/// Puts the entry's state in the document and returns the state it replaced.
+fn Editor.swap_entry(mut ed: Editor, move e: Entry) -> Entry {
+    let before = ed.doc.rect()
+    let settled = same_shell(e.shell, ed.doc, true)
+    let now = shell_of(ed.doc)
+    let kept: Vec<Plane> = []
+    let pool: Vec<Layer> = std.mem.replace(mut ed.doc.layers, [])
+    let known = [l.id for l in pool]
+    for l in move e.shell.layers {
+        for k in 0..pool.len() {
+            if pool[k].id == l.id {
+                l.image = std.mem.replace(mut pool[k].image, move Image.new(0, 0))
+                l.mask = std.mem.replace(mut pool[k].mask, .None)
+                pool[k].id = 0
+                break
+            }
+        }
+        ed.doc.layers.push(move l)
+    }
+    for l in move pool {
+        if l.id == 0 { continue }
+        let id = l.id
+        let im = std.mem.replace(mut l.image, move Image.new(0, 0))
+        let m: Option<Mask> = std.mem.replace(mut l.mask, .None)
+        kept.push(Plane { layer: id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(move im) })
+        kept.push(Plane { layer: id, kind: PlaneKind.LayerMask, data: PlaneData.Cover(move m) })
+    }
+    ed.doc.width = e.shell.width
+    ed.doc.height = e.shell.height
+    ed.doc.dpi = e.shell.dpi
+    ed.doc.active = e.shell.active
+    let area = Rect.new(0, 0, 0, 0)
+    for p in move e.planes {
+        let id = p.layer
+        let back = swap_plane(mut ed.doc, move p)
+        area = area.union(plane_area(ed.doc, back))
+        // A layer that was not there before leaves no old pixels behind.
+        if id == 0 || known.contains(id) { kept.push(move back) }
+    }
+    ed.touch(if settled { area } else { before.union(ed.doc.rect()) })
+    Entry { label: e.label.clone(), shell: move now, planes: move kept }
+}
+
+priv fn plane_area(d: Document, p: Plane) -> Rect {
+    if p.data is .Patch { rect: r, .. } {
+        if p.kind != PlaneKind.Pixels { return r }
+        if d.index_of(p.layer) is .Some(i) { return Rect.new(r.x + coord(d.layers[i].x), r.y + coord(d.layers[i].y), r.w, r.h) }
+    }
+    d.rect()
+}
+
+priv fn swap_plane(mut d: Document, move p: Plane) -> Plane {
+    let layer = p.layer
+    let kind = p.kind
+    let i = d.index_of(layer) ?? d.layers.len()
+    let there = i < d.layers.len()
+    match move p.data {
+        .Pixels { image: im } => {
+            if there { im = std.mem.replace(mut d.layers[i].image, move im) }
+            Plane { layer: layer, kind: kind, data: PlaneData.Pixels(move im) }
+        },
+        .Cover { mask: m } => {
+            if kind == PlaneKind.Selection { m = std.mem.replace(mut d.selection, move m) }
+            else if there { m = std.mem.replace(mut d.layers[i].mask, move m) }
+            Plane { layer: layer, kind: kind, data: PlaneData.Cover(move m) }
+        },
+        .Patch { rect: r, bytes: b } => {
+            if kind == PlaneKind.Selection {
+                let held: Option<Mask> = std.mem.replace(mut d.selection, .None)
+                d.selection = swap_mask_bytes(move held, r, mut b)
+            } else if there && kind == PlaneKind.LayerMask {
+                let held: Option<Mask> = std.mem.replace(mut d.layers[i].mask, .None)
+                d.layers[i].mask = swap_mask_bytes(move held, r, mut b)
+            } else if there {
+                let w = d.layers[i].image.width
+                swap_bytes(mut d.layers[i].image.pixels, w, 4, r, mut b)
+            }
+            Plane { layer: layer, kind: kind, data: PlaneData.Patch { rect: r, bytes: move b } }
+        },
+    }
+}

@@ -1,0 +1,139 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// The byte paths of adjust_run.blood against the float formulas of adjust.blood.
+namespace photobleed.engine
+
+/// Pixels of all kinds: noise, flat areas, greys, clear and half clear ones.
+priv fn test_picture(w: i32, h: i32) -> Image {
+    let im = Image.new(w, h)
+    let s: u32 = 12345
+    for y in 0..h {
+        for x in 0..w {
+            s = next_random(s)
+            let c = Rgba { r: (s >> 8).to_u8(), g: (s >> 16).to_u8(), b: (s >> 24).to_u8(), a: 255 }
+            if y % 5 == 1 { c = Rgba { r: c.r, g: c.r, b: c.r, a: 255 } }
+            if y % 5 == 2 { c = Rgba { r: (x % 256).to_u8(), g: (y % 256).to_u8(), b: 128, a: 200 } }
+            if y % 5 == 3 && x % 3 == 0 { c = Rgba { a: 0, ..c } }
+            im.set(x, y, c)
+        }
+    }
+    im
+}
+
+priv fn some_row(r: f32, g: f32, b: f32, k: f32) -> MixRow { MixRow { red: r, green: g, blue: b, constant: k } }
+
+priv fn many_adjusts() -> Vec<Adjust> {
+    let tone = LevelsChannel { in_black: 0.05, in_white: 0.9, gamma: 1.4, out_black: 0.02, out_white: 0.95 }
+    let same = LevelsChannel.identity()
+    let c = Rgb { r: 30.0, g: -20.0, b: 45.0 }
+    let out: Vec<Adjust> = [
+        Adjust.Invert, Adjust.Grayscale, Adjust.Posterize { levels: 5 }, Adjust.Threshold { level: 0.4 },
+        Adjust.BrightnessContrast { brightness: 22.0, contrast: 14.0, legacy: false }, Adjust.BrightnessContrast { brightness: -40.0, contrast: 60.0, legacy: true },
+        Adjust.Levels { master: tone, red: same, green: tone, blue: same },
+        Adjust.Curves { master: [CurvePoint { input: 0.0, output: 0.1 }, CurvePoint { input: 0.5, output: 0.7 }, CurvePoint { input: 1.0, output: 1.0 }], red: [], green: [], blue: [], pencil: false },
+        Adjust.Exposure { exposure: 0.7, offset: 0.02, gamma: 1.1 },
+        Adjust.ColorBalance { shadows: c, midtones: c, highlights: c, preserve_luminosity: true },
+        Adjust.Vibrance { vibrance: 50.0, saturation: 10.0 },
+        Adjust.BlackWhite { weights: [40.0, 60.0, 40.0, 60.0, 20.0, 80.0], tint: .None }, Adjust.BlackWhite { weights: [-50.0, 160.0, 240.0, 10.0, 20.0, -80.0], tint: .None },
+        Adjust.BlackWhite { weights: [], tint: .Some(Rgb { r: 0.9, g: 0.8, b: 0.6 }) },
+        Adjust.PhotoFilter { color: Rgb { r: 0.9, g: 0.5, b: 0.1 }, density: 0.4, preserve_luminosity: true },
+        Adjust.ChannelMixer { matrix: [some_row(0.7, 0.3, -0.2, 0.1), some_row(0.0, 1.0, 0.0, 0.0), some_row(0.4, 0.4, 0.4, -0.1)], monochrome: false },
+        Adjust.ChannelMixer { matrix: [some_row(0.4, 0.4, 0.2, 0.0)], monochrome: true }, Adjust.ChannelMixer { matrix: [], monochrome: true },
+        Adjust.GradientMap { stops: [GradientStop { position: 0.0, color: Rgb { r: 0.1, g: 0.0, b: 0.4 } }, GradientStop { position: 1.0, color: Rgb { r: 1.0, g: 0.9, b: 0.5 } }], reverse: false, dither: false },
+        Adjust.GradientMap { stops: [GradientStop { position: 0.0, color: Rgb { r: 0.1, g: 0.0, b: 0.4 } }, GradientStop { position: 1.0, color: Rgb { r: 1.0, g: 0.9, b: 0.5 } }], reverse: true, dither: true },
+        Adjust.SelectiveColor { relative: true, adjustments: [InkShift { cyan: 20.0, magenta: -30.0, yellow: 10.0, black: 5.0 }, InkShift { cyan: -20.0, magenta: 30.0, yellow: 10.0, black: 5.0 }] },
+        Adjust.HueSaturation { hue: 40.0, saturation: 20.0, lightness: 0.0, colorize: true, ranges: [] },
+        Adjust.HueSaturation { hue: 0.0, saturation: 0.0, lightness: 0.0, colorize: false, ranges: [HueRange { hue: 30.0, saturation: 40.0, ..HueRange.neutral(1) }] },
+        Adjust.HueSaturation { hue: 900.0, saturation: 20.0, lightness: 0.0, colorize: false, ranges: [] },
+    ]
+    for hue in [0.0f32, 37.0, -120.0, 180.0, -180.0] {
+        for s in [0.0f32, 35.0, -60.0, 100.0, -100.0] {
+            for l in [0.0f32, 15.0, -25.0] { out.push(Adjust.HueSaturation { hue: hue, saturation: s, lightness: l, colorize: false, ranges: [] }) }
+        }
+    }
+    out
+}
+
+test "fast adjustments equal the formulas on every kind of pixel" {
+    let im = test_picture(203, 40)
+    for partial in [0i32, 1, 2] {
+        let d = Document.from_image("p", move im.duplicate())?
+        d.width = 150
+        let ed = Editor.new(move d)
+        ed.move_layer(ed.doc.active, 0, 0)?
+        ed.doc.layers[0].background = false
+        ed.move_layer(ed.doc.active, -13, 2)?
+        if partial > 0 { ed.select_ellipse(Rect.new(-5, 3, 120, 30), SelectOp.Replace)? }
+        if partial > 1 { ed.feather_selection(4.0)? }
+        let start = ed.history_position()
+        for a in many_adjusts() {
+            let before = ed.doc.layers[0].image.duplicate()
+            let r = ed.doc.layers[0].bounds()
+            if ed.doc.selection is .Some(m) { r = r.intersect(m.bounds()) }
+            let want = adjusted_by_place(a, ed.doc.layers[0], r, ed.doc.selection)
+            ed.adjust(a)?
+            assert ed.doc.layers[0].image.pixels == want.pixels
+            while ed.history_position() > start { ed.undo()? }
+            assert ed.doc.layers[0].image.pixels == before.pixels
+        }
+    }
+}
+
+test "eight at once equal the hue formula on a grid of all colours" {
+    let im = Image.new(256, 256)
+    for y in 0i32..256 { for x in 0i32..256 { im.set(x, y, Rgba { r: (x & 0xfc).to_u8() | (y & 3).to_u8(), g: (y & 0xfc).to_u8() | (x & 3).to_u8(), b: ((x * 7 + y * 13) & 255).to_u8(), a: 255 }) } }
+    let ed = Editor.new(move Document.from_image("p", move im)?)
+    for a in many_adjusts() {
+        if !(a is .HueSaturation { .. } | .BlackWhite { .. } | .Grayscale | .ChannelMixer { .. }) { continue }
+        let want = adjusted_by_place(a, ed.doc.layers[0], ed.doc.rect(), .None)
+        ed.adjust(a)?
+        assert ed.doc.layers[0].image.pixels == want.pixels
+        if ed.can_undo() { ed.undo()? }
+    }
+}
+
+test "adjustments in one run equal the same adjustments one by one" {
+    let im = test_picture(131, 40)
+    let fused = Editor.new(move Document.from_image("p", move im.duplicate())?)
+    let plain = Editor.new(move Document.from_image("p", move im)?)
+    let all = many_adjusts()
+    let run = AdjustRun.new()
+    let s: u32 = 99
+    let longest: u64 = 0
+    for _ in 0..400 {
+        // The first ten work on the channels alone for the most part, so runs grow long.
+        s = next_random(s)
+        let most = if (s >> 8) % 8 == 0 { all.len() } else { 10 }
+        let a: view Adjust = all[(s >> 12).to_u64() % most]
+        fused.adjust_in_run(a, mut run)?
+        fused.clear_history()
+        plain.adjust(a)?
+        longest = std.num.max(longest, run.steps)
+        if (s >> 24) % 16 == 0 {
+            fused.finish_run(mut run)
+            assert fused.doc.layers[0].image.pixels == plain.doc.layers[0].image.pixels
+            assert run.steps == 0
+            // Extreme settings soon flatten the picture.
+            let fresh = test_picture(131, 40)
+            plain.doc.layers[0].image = move fresh.duplicate()
+            fused.doc.layers[0].image = move fresh
+        }
+    }
+    assert longest > 4
+    fused.finish_run(mut run)
+    assert fused.doc.layers[0].image.pixels == plain.doc.layers[0].image.pixels
+}
+
+test "a run makes the checks of a single adjustment" {
+    let ed = Editor.new(move Document.from_image("p", move test_picture(40, 20))?)
+    let run = AdjustRun.new()
+    let before = ed.revision
+    ed.adjust_in_run(Adjust.Invert, mut run)?
+    ed.adjust_in_run(Adjust.Posterize { levels: 5 }, mut run)?
+    assert run.steps == 2
+    assert ed.revision == before + 2
+    assert ed.dirty == .Some(Rect.new(0, 0, 40, 20))
+    ed.doc.layers[0].locked = true
+    assert (try ed.adjust_in_run(Adjust.Invert, mut run)) is .Err(EditError.Locked)
+    assert run.steps == 2
+}

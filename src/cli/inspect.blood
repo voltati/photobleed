@@ -1,0 +1,41 @@
+namespace photobleed.cli
+
+@derive(std.Json)
+priv struct Summary {
+    id: u64, name: str, kind: str, visible: bool, locked: bool,
+    opacity: f32, fill: f32, clipped: bool, blend: str, bounds: Vec<i32>,
+    hasMask: bool, maskEnabled: bool, parent: u64
+}
+
+@derive(std.Json)
+priv struct Info {
+    name: str, width: i32, height: i32, resolution: f32, depth: i32, mode: str,
+    activeLayer: u64, hasSelection: bool, layers: Vec<Summary>
+}
+
+fn inspect(doc: photobleed.engine.Document) -> str {
+    let layers = Vec.new<Summary>()
+    // PhotoCraft lists the topmost layer first.
+    let i = doc.layers.len()
+    while i > 0 {
+        i -= 1
+        let l = doc.layers[i]
+        let kind = if l.is_group() { "Group" } else if l.is_pixel() { "Pixel" } else { "Adjustment" }
+        let bounds = if l.is_pixel() { l.bounds() } else { doc.rect() }
+        layers.push(move Summary { id: l.id, name: l.name.clone(), kind: move kind, visible: l.visible, locked: l.locked,
+            opacity: l.opacity, fill: l.fill, clipped: l.clipped, blend: l.blend.label(), bounds: [bounds.x, bounds.y, bounds.w, bounds.h],
+            hasMask: l.mask.is_some(), maskEnabled: l.mask_enabled, parent: l.parent })
+    }
+    std.json.encode(Info { name: doc.name.clone(), width: doc.width, height: doc.height, resolution: doc.dpi,
+        depth: 8, mode: "RGB", activeLayer: doc.active, hasSelection: doc.selection.is_some(), layers: move layers })
+}
+
+fn sample(doc: photobleed.engine.Document, p: std.json.Value) -> str fails { Problem } {
+    let x = coord(p, "x")?
+    let y = coord(p, "y")?
+    if x < 0 || y < 0 || x >= doc.width || y >= doc.height { fail .Invalid("Sample lies outside the canvas.") }
+    let im = doc.composite_rect(photobleed.engine.Rect.new(x, y, 1, 1))
+    let c = im.get(0, 0)
+    let values: Vec<f32> = [c.r.to_f32() / 255.0, c.g.to_f32() / 255.0, c.b.to_f32() / 255.0, c.a.to_f32() / 255.0]
+    std.json.encode(values)
+}

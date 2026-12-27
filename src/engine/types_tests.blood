@@ -1,0 +1,33 @@
+namespace photobleed.engine
+
+test "adjust json round trip" {
+    let a = Adjust.Curves {
+        master: [CurvePoint { input: 0.0, output: 0.1 }, CurvePoint { input: 1.0, output: 0.8 }],
+        red: [], green: [], blue: [], pencil: false,
+    }
+    let text = std.json.encode(a)
+    let back = std.json.decode<Adjust>(text)?
+    assert std.json.encode(back) == text
+}
+
+test "layer kind json keeps its adjustment" {
+    let k = LayerKind.Adjustment(Adjust.Posterize { levels: 4 })
+    let text = std.json.encode(k)
+    let back = std.json.decode<LayerKind>(text)?
+    assert std.json.encode(back) == text
+}
+
+test "blend names round trip" {
+    for m in blend_modes() {
+        assert BlendMode.from_slug(m.slug()) == .Some(m)
+        assert BlendMode.from_slug(m.label()) == .Some(m)
+    }
+    assert BlendMode.from_psd_key("mul ") == .Some(BlendMode.Multiply)
+    assert BlendMode.from_psd_key("nope") == .None
+}
+
+test "rect intersect and union" {
+    let a = Rect.new(-5, 0, 10, 10)
+    assert a.intersect(Rect.new(0, 0, 4, 4)) == Rect.new(0, 0, 4, 4)
+    assert a.union(Rect.new(8, 8, 1, 1)) == Rect.new(-5, 0, 14, 10)
+}

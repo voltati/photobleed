@@ -1,0 +1,77 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/format.
+// Failures, limits and the result of reading a file.
+namespace photobleed.pcraft
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes are not a PhotoCraft file.
+    NotPcraft,
+    /// The file contradicts itself or is damaged.
+    Corrupt { what: str },
+    /// A later format version wrote the file.
+    TooNew { generator: str },
+    /// The file is sound, but dropping `what` would change the picture.
+    Unsupported { what: str },
+    /// Reading or writing it would go past a limit.
+    TooLarge { what: str },
+    /// The document given to `encode` contradicts itself.
+    Invalid { what: str },
+}
+
+pub fn describe(err: Error) -> str {
+    match err {
+        .NotPcraft => "this is not a PhotoCraft file",
+        .Corrupt { what } => "the PhotoCraft file is damaged: $what",
+        .TooNew { generator } => "a newer version wrote this PhotoCraft file: $generator",
+        .Unsupported { what } => "Photobleed cannot open this PhotoCraft file: $what",
+        .TooLarge { what } => "the PhotoCraft file is too large: $what",
+        .Invalid { what } => "the document cannot be saved: $what",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The file itself.
+    pub file_bytes: u64 = 1073741824,
+    /// manifest.json.
+    pub manifest_bytes: u64 = 67108864,
+    /// Objects, arrays and commas in manifest.json. This bounds the memory of the parsed tree.
+    /// A Color Lookup of 64 x 64 x 64 takes 786432, so five fit.
+    pub manifest_items: u64 = 4194304,
+    /// Decoded layer pixels, masks and the selection together.
+    pub pixel_bytes: u64 = 2147483648,
+}
+
+pub struct Loaded {
+    pub doc: photobleed.engine.Document,
+    /// What the file holds that the document cannot, each named once. None of it changes the picture
+    /// except the colour profile. Empty when a save keeps everything.
+    pub dropped: Vec<str>,
+}
+
+priv const FORMAT_VERSION: u64 = 1
+priv const TILE: i32 = 256
+/// The longest side of a layer, 30000, rounded out to tile borders.
+priv const MAX_SPAN: i32 = 30464
+/// Upstream refuses tiles further out than this.
+priv const TILE_MIN: i64 = -8388608
+priv const TILE_MAX: i64 = 8388606
+/// Nested groups. Each takes three JSON levels, and std.json stops at 256 levels.
+priv const MAX_GROUPS: u64 = 75
+priv const MAX_JSON_DEPTH: u64 = 256
+/// Files inside the ZIP, the manifest included.
+priv const MAX_ENTRIES: u64 = 65536
+
+/// A name from the file, fit for a message.
+priv fn shown(name: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        if count == 60 { out.push("..."); break }
+        if c < 32 || c == 127 { out.push(" ") } else { out.push_char(c) }
+        count = count + 1
+    }
+    out
+}

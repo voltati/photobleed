@@ -1,0 +1,165 @@
+namespace photobleed.formats
+
+test "PNG round trips preserve transparent RGB, alpha and tails across SIMD boundaries" {
+    provide { Codec } {
+        for w in [1i32, 2, 3, 4, 5, 7, 8, 15, 16, 17, 127, 257] {
+            let im = photobleed.engine.Image.new(w, 11)
+            for y in 0i32..11 {
+                for x in 0..w {
+                    let i = (x + 17 * (y / 2)) % 256
+                    im.set(x, y, photobleed.engine.Rgba {
+                        r: (255 - i).to_u8(), g: (i * 13 % 256).to_u8(), b: (i * 7 % 256).to_u8(), a: i.to_u8()
+                    })
+                }
+            }
+            let png = write_raster(move im.duplicate(), "png", 0)?
+            let restored = read_raster(png)?
+            assert restored.width == w && restored.height == 11
+            assert std.bytes.cmp(restored.pixels, im.pixels) == .Equal
+            assert png[25] == 6 && tag(png, 37, b"IDAT")
+            png[45] = png[45] ^ 16
+            assert (try read_raster(png)).is_err()
+        }
+    }
+}
+
+test "PNG solid color stays compressed and chunk checks reject damaged data" {
+    provide { Codec } {
+        let im = photobleed.engine.Image.filled(512, 96, photobleed.engine.Rgba.white())
+        let png = write_raster(move im, "png", 0)?
+        assert png.len() < 4096
+        assert read_raster(png)?.get(511, 95) == photobleed.engine.Rgba.white()
+        let n = png.len()
+        assert (try read_raster(png[..n - 1])).is_err()
+        png[n - 1] = png[n - 1] ^ 1
+        assert (try read_raster(png)).is_err()
+    }
+}
+
+priv fn test_png_chunk(mut data: Vec<u8>, name: [u8], part: [u8]) {
+    data.push_u32_be(part.len().to_u32())
+    let at = data.len()
+    data.push_bytes(name)
+    data.push_bytes(part)
+    let crc = std.hash.crc32(data[at..])
+    data.push_u32_be(crc)
+}
+
+priv fn test_png(color: u8, raw: [u8], metadata: bool) -> Vec<u8> {
+    let png = Vec.new<u8>()
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header = Vec.new<u8>()
+    header.push_u32_be(19)
+    header.push_u32_be(10)
+    header.push(8)
+    header.push(color)
+    header.push_bytes(b"\x00\x00\x00")
+    test_png_chunk(mut png, b"IHDR", header)
+    if metadata { test_png_chunk(mut png, b"tEXt", b"Comment\x00test") }
+    let stream = std.compress.deflate.deflate_zlib(raw)
+    test_png_chunk(mut png, b"IDAT", stream[..1])
+    test_png_chunk(mut png, b"IDAT", stream[1..])
+    test_png_chunk(mut png, b"IEND", b"")
+    png
+}
+
+test "RGB and RGBA PNGs with all filters and split IDAT match the metadata decoder" {
+    provide { Codec } {
+        for color in [2u8, 6u8] {
+            let stride = if color == 2 { 58u64 } else { 77u64 }
+            let raw = Vec.new<u8>()
+            for y in 0u64..10 {
+                raw.push(((y + 4) % 5).to_u8())
+                for x in 1u64..stride { raw.push(((x * x + 7 * y * x + 53 * y) % 256).to_u8()) }
+            }
+            let plain = test_png(color, raw, false)
+            let meta = test_png(color, raw, true)
+            let alpha = false
+            let warnings = Vec.new<str>()
+            let decoded = read_pixels(plain, mut alpha, mut warnings)?
+            let reference = read_raster(meta)?
+            assert alpha == (color == 6) && warnings.len() == 0
+            assert std.bytes.eq(decoded.pixels, reference.pixels)
+        }
+    }
+}
+
+test "Plain PNG checks filter codes and decompressed row count" {
+    provide { Codec } {
+        let raw = Vec.filled(770, 0u8)
+        let valid = test_png(6, raw, false)
+        assert simple_png(valid)
+        let fallback = test_png(6, raw, true)
+        assert !simple_png(fallback)
+        raw[77] = 5
+        assert (try read_raster(test_png(6, raw, false))).is_err()
+        raw[77] = 0
+        assert (try read_raster(test_png(6, raw[..769], false))).is_err()
+        raw.push(0)
+        assert (try read_raster(test_png(6, raw, false))).is_err()
+    }
+}
+
+test "Background RGB packing preserves odd widths and refuses to drop any alpha" {
+    provide { Codec } {
+        for w in [1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 33, 257] {
+            let im = photobleed.engine.Image.new(w, 5)
+            for y in 0i32..5 {
+                for x in 0..w {
+                    let i = (x + y * 43) % 256
+                    im.set(x, y, photobleed.engine.Rgba {
+                        r: i.to_u8(), g: (255 - i).to_u8(), b: (i * 3 % 256).to_u8(), a: 255
+                    })
+                }
+            }
+            let rgb = encode_png_background(im.pixels, w, 5)?
+            assert rgb[25] == 2 && std.bytes.eq(read_raster(rgb)?.pixels, im.pixels)
+            assert encode_png(im.pixels, w, 5)?[25] == 6
+            assert (try encode_png_background(im.pixels[..im.pixels.len() - 1], w, 5)).is_err()
+            for at in [3u64, 7, 11, 15, im.pixels.len() - 1] {
+                im.pixels[at] = if at == 7 || at == im.pixels.len() - 1 { 254 } else { 0 }
+                let rgba = encode_png_background(im.pixels, w, 5)?
+                assert rgba[25] == 6 && std.bytes.eq(read_raster(rgba)?.pixels, im.pixels)
+                im.pixels[at] = 255
+            }
+        }
+    }
+}
+
+test "Parallel PNG zlib stream round trips via the plain and system decoders" {
+    provide { Codec } {
+        assert png_workers(65536) == 1 && png_workers(33554433) == 1
+        let w = 1021i32
+        let h = 517i32
+        let im = photobleed.engine.Image.new(w, h)
+        let state = 0x9ca5e3u32
+        for i in 0u64..im.pixels.len() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+            im.pixels[i] = (state >> 24).to_u8()
+        }
+        // Exercise both sides of the parallel threshold and a short final part.
+        for n in [1048575u64, 1048576, 1048577, im.pixels.len()] {
+            let raw = Vec.filled(n, 0u8)
+            let serial = serial_png(im.pixels[..n])?
+            inflate_png(serial[41..serial.len() - 16], mut raw.view_of_mut())?
+            assert std.bytes.eq(raw, im.pixels[..n])
+            let stream = parallel_png(im.pixels[..n])
+            if png_workers(n) < 2 { assert stream.is_empty(); continue }
+            assert stream.len() > 63 && stream[41] == 120 && stream[42] == 1
+            inflate_png(stream[41..stream.len() - 16], mut raw.view_of_mut())?
+            assert std.bytes.eq(raw, im.pixels[..n])
+        }
+        for rgb in [false, true] {
+            if rgb {
+                for i in 0u64..im.pixels.len() / 4 { im.pixels[i * 4 + 3] = 255 }
+            }
+            let png = if rgb { encode_png_background(im.pixels, w, h)? } else { encode_png(im.pixels, w, h)? }
+            assert std.bytes.eq(read_raster(png)?.pixels, im.pixels)
+            let meta = Vec.new<u8>()
+            meta.push_bytes(png[..33])
+            test_png_chunk(mut meta, b"tEXt", b"Comment\x00test")
+            meta.push_bytes(png[33..])
+            assert !simple_png(meta) && std.bytes.eq(read_raster(meta)?.pixels, im.pixels)
+        }
+    }
+}

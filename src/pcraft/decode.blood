@@ -1,0 +1,215 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/format.
+// Reads a .pcraft bundle: a ZIP with manifest.json and one zstd frame per distinct tile.
+// Anything the engine cannot draw the same way is refused by name. Harmless extras are listed in `dropped`.
+namespace photobleed.pcraft
+
+/// The document in a .pcraft file.
+pub fn decode(data: [u8]) -> photobleed.engine.Document fails { Error } {
+    let loaded = load(data)?
+    move loaded.doc
+}
+
+/// Like `decode`, and names what a save from Photobleed would lose.
+pub fn load(data: [u8]) -> Loaded fails { Error } { load_with(data, Limits {})? }
+
+pub fn load_with(data: [u8], limits: Limits) -> Loaded fails { Error } {
+    if data.len() > limits.file_bytes { fail Error.TooLarge { what: "the file" } }
+    if data.len() < 4 || data[0..4] != b"PK\x03\x04" { fail Error.NotPcraft }
+    let options = zip.Options {
+        max_entries: MAX_ENTRIES, max_archive_bytes: limits.file_bytes, max_entry_bytes: limits.file_bytes,
+        max_inflated_bytes: limits.file_bytes, max_inflate_bytes: limits.manifest_bytes,
+    }
+    let archive = try { zip.Archive.from_bytes_with(data, options)? } catch {
+        zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } => fail Error.TooLarge { what: "its contents" },
+        _ => fail Error.Corrupt { what: "the ZIP container cannot be read" },
+    }
+    let .Some(at) = archive.find("manifest.json") else { fail Error.NotPcraft }
+    if archive.entries()[at].uncompressed_size > limits.manifest_bytes { fail Error.TooLarge { what: "its manifest" } }
+    let json = try { archive.bytes_at(at, options)? } catch { _ => fail Error.Corrupt { what: "manifest.json cannot be read" } }
+    preflight(json, limits)?
+    let root = try { std.json.decode_value_bytes(json, MAX_JSON_DEPTH)? } catch { std.json.Bad { .. } => fail Error.Corrupt { what: "manifest.json is not valid JSON" } }
+    let version = whole(root, "format_version")?
+    if version == 0 { fail bad("format_version") }
+    if version > FORMAT_VERSION {
+        let by = if root.get_view("generator") is .Some(g) { g.as_str() ?? "" } else { "" }
+        fail Error.TooNew { generator: "${shown(by)} (format $version)" }
+    }
+    let source = Source { archive: move archive, options: options, budget: limits.pixel_bytes, dropped: [], width: 0, height: 0 }
+    let doc = read_document(field(root, "document")?, mut source)?
+    Loaded { doc: move doc, dropped: move source.dropped }
+}
+
+priv fn read_document(d: std.json.Value, mut s: Source) -> photobleed.engine.Document fails { Error } {
+    let mode = text(d, "mode")?
+    if mode != "Rgb" { fail Error.Unsupported { what: "its colour mode is ${shown(mode)}" } }
+    let depth = text(d, "depth")?
+    if depth != "U8" { fail Error.Unsupported { what: "it has ${shown(depth)} samples, and Photobleed works in 8 bits" } }
+    let size = field(d, "size")?
+    let w = whole(size, "width")?
+    let h = whole(size, "height")?
+    if w == 0 || h == 0 { fail bad("size") }
+    if w > 30000 || h > 30000 || !photobleed.engine.valid_size(w.to_i32(), h.to_i32()) { fail Error.TooLarge { what: "the canvas is $w x $h pixels" } }
+    s.width = w.to_i32()
+    s.height = h.to_i32()
+    let doc = try { photobleed.engine.Document.new(s.width, s.height)? } catch { _ => fail bad("size") }
+    doc.name = text(d, "name")?
+    doc.dpi = number(d, "resolution_dpi")?
+    if !(doc.dpi > 0.0) { fail bad("resolution_dpi") }
+    note_extras(d, mut s)?
+    let layers: Vec<photobleed.engine.Layer> = []
+    read_layers(list(d, "layers")?, 0, 0, mut s, mut layers)?
+    let seen: Map<u64, bool> = Map.new()
+    for l in layers {
+        // Ids above this would leave no room for new layers.
+        if l.id == 0 || l.id >= 9223372036854775807 || seen.contains(l.id) { fail bad("id") }
+        seen.put(l.id, true)
+        if l.id >= doc.next_id { doc.next_id = l.id + 1 }
+        doc.active = l.id
+    }
+    doc.layers = move layers
+    if optional(d, "selection") is .Some(sel) { doc.selection = .Some(plane(mut s, sel, true)?) }
+    doc
+}
+
+/// Notes document data that the engine has no place for. Spot channels show in the picture, so they are refused.
+priv fn note_extras(d: std.json.Value, mut s: Source) fails { Error } {
+    if optional(d, "channels") is .Some(channels) {
+        for i in 0..channels.len() {
+            if has(item(channels, i, "channels")?, "spot") { fail Error.Unsupported { what: "it has a spot colour channel" } }
+            note(mut s, "saved alpha channels")
+        }
+    }
+    if has(d, "icc_profile") { note(mut s, "the colour profile") }
+    if optional(d, "guides") is .Some(g) && (is_filled(g, "horizontal") || is_filled(g, "vertical")) { note(mut s, "guides") }
+    if is_filled(d, "paths") || has(d, "work_path") || has(d, "clipping_path") { note(mut s, "paths") }
+    if has(d, "quick_mask") { note(mut s, "the quick mask") }
+    if is_filled(d, "layer_comps") { note(mut s, "layer comps") }
+    if has(d, "timeline") { note(mut s, "the timeline") }
+    if is_filled(d, "notes") { note(mut s, "notes") }
+    if is_filled(d, "patterns") { note(mut s, "patterns") }
+    if optional(d, "slices") is .Some(x) && is_filled(x, "user") { note(mut s, "slices") }
+    if optional(d, "variables") is .Some(x) && (is_filled(x, "defs") || is_filled(x, "data_sets")) { note(mut s, "variables") }
+    if optional(d, "measurement") is .Some(x) && is_filled(x, "count_groups") { note(mut s, "count markers") }
+    if optional(d, "metadata") is .Some(m) {
+        if has(m, "xmp") { note(mut s, "XMP metadata") }
+        if has(m, "exif") { note(mut s, "EXIF metadata") }
+        if is_filled(m, "psd_resources") || is_filled(m, "psd_global_blocks") { note(mut s, "Photoshop-only data") }
+    }
+}
+
+/// Appends the layers bottom to top, the children of a group before the group.
+priv fn read_layers(from: std.json.Value, parent: u64, depth: u64, mut s: Source, mut out: Vec<photobleed.engine.Layer>) fails { Error } {
+    if depth > MAX_GROUPS { fail Error.TooLarge { what: "its layers are nested too deep" } }
+    for i in 0..from.len() {
+        let v = item(from, i, "layers")?
+        let name = text(v, "name")?
+        let id = whole(v, "id")?
+        let content = field(v, "content")?
+        let kind = text(content, "kind")?
+        refuse_undrawable(v, name, mut s)?
+        let layer = if kind == "raster" {
+            let p = raster(mut s, field(content, "surface")?)?
+            photobleed.engine.Layer { id: id, name: "", kind: photobleed.engine.LayerKind.Pixel, x: p.x, y: p.y, image: move p.image }
+        } else if kind == "adjustment" {
+            photobleed.engine.Layer { id: id, name: "", kind: photobleed.engine.LayerKind.Adjustment { adjust: read_adjust(field(content, "adjustment")?, name, mut s)? }, image: photobleed.engine.Image.new(0, 0) }
+        } else if kind == "group" {
+            if has(content, "artboard") { fail refuse(name, "is an artboard") }
+            if has(content, "frame_stroke") { fail refuse(name, "is a frame") }
+            read_layers(list(content, "children")?, id, depth + 1, mut s, mut out)?
+            photobleed.engine.Layer { id: id, name: "", kind: photobleed.engine.LayerKind.Group, image: photobleed.engine.Image.new(0, 0) }
+        } else { fail refuse(name, "is a ${shown(kind)} layer") }
+        let blend = text(v, "blend")?
+        let .Some(mode) = blend_named(blend) else { fail refuse(name, "has the unknown blend mode ${shown(blend)}") }
+        layer.name = name.clone()
+        layer.parent = parent
+        // Only a group can pass through. Upstream draws any other layer in that mode as Normal.
+        layer.blend = if mode == photobleed.engine.BlendMode.PassThrough && kind != "group" { photobleed.engine.BlendMode.Normal } else { mode }
+        layer.visible = flag(v, "visible")?
+        layer.clipped = flag(v, "clipped")?
+        layer.opacity = number(v, "opacity")?.clamp(0.0, 1.0)
+        layer.fill = number(v, "fill_opacity")?.clamp(0.0, 1.0)
+        read_locks(field(v, "locks")?, mut layer, parent == 0 && i == 0, mut s)?
+        if optional(v, "mask") is .Some(m) {
+            if number(m, "density")? != 1.0 || number(m, "feather")? != 0.0 { fail refuse(name, "has a mask with density or feather") }
+            if !flag(m, "linked")? { note(mut s, "the unlinked state of masks") }
+            layer.mask_enabled = flag(m, "enabled")?
+            layer.mask = .Some(plane(mut s, field(m, "surface")?, false)?)
+        }
+        out.push(move layer)
+    }
+}
+
+priv fn read_locks(v: std.json.Value, mut layer: photobleed.engine.Layer, bottom: bool, mut s: Source) fails { Error } {
+    layer.locked = flag(v, "all")?
+    let transparency = flag(v, "transparency")?
+    let position = flag(v, "position")?
+    // These two locks mark the Background, whatever its name. `encode` puts them back.
+    layer.background = bottom && transparency && position && layer.is_pixel() && !layer.clipped
+    if !layer.locked && (!layer.background && (transparency || position) || flag(v, "pixels")?) { note(mut s, "locks on only part of a layer") }
+}
+
+/// Refuses settings that change how the layer looks and that the engine lacks.
+priv fn refuse_undrawable(v: std.json.Value, name: str, mut s: Source) fails { Error } {
+    if has(v, "vector_mask") { fail refuse(name, "has a vector mask") }
+    if has(v, "frame") { fail refuse(name, "is a frame") }
+    if has(v, "video") { fail refuse(name, "is a video layer") }
+    if optional(v, "effects") is .Some(e) && is_filled(e, "items") {
+        if flag(e, "enabled")? { fail refuse(name, "has layer effects") }
+        note(mut s, "hidden layer effects")
+    }
+    if v.get_view("excluded_channels") is .Some(_) && whole(v, "excluded_channels")? != 0 { fail refuse(name, "leaves out colour channels") }
+    if optional(v, "blend_if") is .Some(b) && !blends_fully(b) { fail refuse(name, "uses Blend If") }
+    if optional(v, "advanced") is .Some(a) && !plain_blending(a) { fail refuse(name, "uses advanced blending") }
+    if has(v, "link_group") { note(mut s, "layer links") }
+    if has(v, "generative") { note(mut s, "generated variations") }
+    if has(v, "xmp") { note(mut s, "XMP metadata of layers") }
+    if is_filled(v, "psd_blocks") { note(mut s, "Photoshop-only data") }
+    if (text(v, "label")? != "None") { note(mut s, "layer label colours") }
+}
+
+/// True when every Blend If range is black [0, 0] and white [255, 255].
+priv fn blends_fully(v: std.json.Value) -> bool {
+    let .Some(ranges) = v.get_view("ranges") else { return false }
+    for i in 0..ranges.len() {
+        let .Some(pair) = ranges.at_view(i) else { return false }
+        for k in 0..pair.len() {
+            let .Some(r) = pair.at_view(k) else { return false }
+            if !both(r, "black", 0) || !both(r, "white", 255) { return false }
+        }
+    }
+    true
+}
+
+priv fn both(r: std.json.Value, key: str, want: u64) -> bool {
+    let .Some(v) = r.get_view(key) else { return false }
+    if v.len() != 2 { return false }
+    for i in 0u64..2 {
+        let .Some(x) = v.at_view(i) else { return false }
+        if x.as_u64() != .Some(want) { return false }
+    }
+    true
+}
+
+priv fn plain_blending(a: std.json.Value) -> bool {
+    let .Some(k) = a.get_view("knockout") else { return false }
+    k.as_str() == .Some("None") && is_flag(a, "blend_interior", false) && is_flag(a, "blend_clipped", true)
+        && is_flag(a, "transparency_shapes", true) && is_flag(a, "layer_mask_hides_effects", false)
+        && is_flag(a, "vector_mask_hides_effects", false)
+}
+
+priv fn is_flag(v: std.json.Value, key: str, want: bool) -> bool {
+    if v.get_view(key) is .Some(b) { b.as_bool() == .Some(want) } else { false }
+}
+
+/// Upstream's serde name of a blend mode. The engine's variants carry the same names.
+priv fn blend_name(m: photobleed.engine.BlendMode) -> str {
+    let quoted = std.json.encode(m)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn blend_named(name: str) -> Option<photobleed.engine.BlendMode> {
+    for m in photobleed.engine.blend_modes() { if blend_name(m) == name { return .Some(m) } }
+    .None
+}

@@ -1,0 +1,47 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.engine
+
+pub enum StackMove { Raise, Lower, Front, Back }
+
+// The layer list stores a group's descendants immediately before the group.
+// Keep whole subtrees together when computing the new index of a sibling.
+priv fn subtree_start(d: Document, index: u64) -> u64 {
+    let first = index
+    if d.layers[index].is_group() {
+        let id = d.layers[index].id
+        while first > 0 && d.is_inside(d.layers[first-1].id,id) { first -= 1 }
+    }
+    first
+}
+
+pub fn Editor.arrange_layer(mut ed: Editor, id: u64, direction: StackMove) -> bool fails { EditError } {
+    let at = ed.doc.index_of(id) ?? fail .NoLayer
+    if ed.doc.is_background(id) { fail .Locked }
+    let parent = ed.doc.layers[at].parent
+    let forward = direction is .Raise | .Front
+    let dest = at
+    for i in 0..ed.doc.layers.len() {
+        if ed.doc.layers[i].parent != parent { continue }
+        if i == 0 && ed.doc.is_background(ed.doc.layers[i].id) { continue }
+        if forward && i > at || !forward && i < at {
+            dest = i
+            if direction is .Raise | .Back { break }
+        }
+    }
+    if at == dest { return false }
+    if !forward {
+        let children = at - subtree_start(ed.doc,at)
+        dest = subtree_start(ed.doc,dest) + children
+    }
+    ed.reorder_layer(id,dest)?
+    true
+}
+
+/// Clicking the Background lock converts it into an ordinary, movable layer.
+pub fn Editor.unlock_background(mut ed: Editor, id: u64) fails { EditError } {
+    if !ed.doc.is_background(id) { fail .BadArgument }
+    ed.begin("Layer from Background")
+    ed.doc.background_to_layer(id)
+    ed.commit()
+}

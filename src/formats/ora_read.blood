@@ -1,0 +1,195 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported from PhotoCraft 0766dece, crates/io/src/ora.rs.
+namespace photobleed.formats
+
+priv fn ora_limits(limit: u64) -> zip.Options {
+    zip.Options { max_entries: 16384, max_archive_bytes: BYTE_LIMIT, max_entry_bytes: BYTE_LIMIT,
+        max_inflated_bytes: BYTE_LIMIT, max_inflate_bytes: limit }
+}
+
+// Entries may be referenced repeatedly. Charge inflated PNG bytes and RGBA
+// allocations on every use, before either decompressor can allocate its output.
+priv struct OraBudget { png: u64 = BYTE_LIMIT, pixels: u64 = BYTE_LIMIT }
+
+priv fn ora_image(archive: zip.Archive, src: str, mut budget: OraBudget) -> photobleed.engine.Image needs { Codec } fails { Error } {
+    let at = archive.find(src) ?? fail .Corrupt
+    let size = archive.entries()[at].uncompressed_size
+    if size > budget.png { fail .Size }
+    budget.png -= size
+    let data = archive.bytes_at(at, ora_limits(size)) ?? fail .Corrupt
+    if data.len() < 33 || !tag(data, 0, b"\x89PNG\r\n\x1a\n") || !tag(data, 12, b"IHDR") { fail .Corrupt }
+    if data[24] > 8 { fail .Unsupported("16-bit OpenRaster layer. Photobleed edits 8-bit pixels.") }
+    let w = std.bytes.load_u32_be(data, 16).to_i32()
+    let h = std.bytes.load_u32_be(data, 20).to_i32()
+    check_size(w, h)?
+    let bytes = w.to_u64() * h.to_u64() * 4
+    if bytes > budget.pixels { fail .Size }
+    budget.pixels -= bytes
+    read_raster(data)?
+}
+
+priv fn ora_next(mut scan: xml.Scanner) -> Option<xml.Token> fails { Error } {
+    loop {
+        let step = scan.next() ?? fail .Corrupt
+        match step {
+            .Eof => return .None
+            .NeedMore => fail .Corrupt
+            .Token { token } => {
+                match token.kind {
+                    .Pi | .Comment => continue
+                    .Text => {
+                        for c in token.content(scan.buffer()) {
+                            if c != 32 && c != 10 && c != 13 && c != 9 { fail .Corrupt }
+                        }
+                    }
+                    .Declaration | .Cdata => fail .Corrupt
+                    _ => return .Some(token)
+                }
+            }
+        }
+    }
+}
+
+priv fn ora_close(mut scan: xml.Scanner, name: [u8]) fails { Error } {
+    let t = ora_next(mut scan)? ?? fail .Corrupt
+    if t.kind != .EndTag || t.qualified(scan.buffer()) != name { fail .Corrupt }
+}
+
+priv fn ora_attr(t: xml.Token, buf: [u8], key: str, fallback: str) -> str {
+    if t.attr_qualified(buf, key) is .Some(a) { std.text.trim(a.value(buf)) } else { fallback.clone() }
+}
+
+priv fn ora_flag(t: xml.Token, buf: [u8], key: str) -> bool fails { Error } {
+    match ora_attr(t, buf, key, "false") {
+        "true" | "1" => true
+        "false" | "0" => false
+        _ => fail .Corrupt
+    }
+}
+
+priv fn ora_number(t: xml.Token, buf: [u8], key: str, fallback: f32) -> f32 fails { Error } {
+    let .Some(a) = t.attr_qualified(buf, key) else { return fallback }
+    let n = std.num.parse_f32(std.text.trim(a.value(buf))) ?? fail .Corrupt
+    if !n.is_finite() { fail .Corrupt }
+    n
+}
+
+priv fn ora_offset(t: xml.Token, buf: [u8], key: str, origin: i32) -> i32 fails { Error } {
+    let n = std.num.parse_f64(ora_attr(t, buf, key, "0")) ?? fail .Corrupt
+    let pos = origin.to_f64() + n.round()
+    if !pos.is_finite() || pos.abs() > 10000000.0 { fail .Size }
+    pos.to_i32()
+}
+
+// 0.0.6 introduced explicit isolation. Compare the numeric core so 0.0.10
+// and 0.0.6-rc1 follow the new rules, unlike unversioned legacy files.
+priv fn ora_explicit(version: str) -> bool {
+    if version.len() > 128 { return false }
+    let first = std.text.split(version, "-")
+    let core = std.text.split(first[0], "+")
+    let parts = std.text.split(core[0], ".")
+    if parts.len() != 3 { return false }
+    let major = std.num.parse_u32(parts[0]) ?? return false
+    let minor = std.num.parse_u32(parts[1]) ?? return false
+    let patch = std.num.parse_u32(parts[2]) ?? return false
+    major > 0 || minor > 0 || patch >= 6
+}
+
+priv struct OraStack { id: u64, x: i32, y: i32, depth: u64, explicit: bool }
+
+priv fn ora_stack(mut scan: xml.Scanner, archive: zip.Archive, parent: OraStack,
+                  mut doc: photobleed.engine.Document, mut budget: OraBudget) needs { Codec } fails { Error } {
+    if parent.depth > ORA_DEPTH { fail .Size }
+    loop {
+        let t = ora_next(mut scan)? ?? fail .Corrupt
+        let buf = scan.buffer()
+        let group = t.qualified(buf) == b"stack"
+        if t.kind == .EndTag {
+            if !group { fail .Corrupt }
+            return
+        }
+        if !group && t.qualified(buf) != b"layer" { fail .Unsupported("unknown OpenRaster stack element") }
+        if (group && parent.depth >= ORA_DEPTH) || doc.layers.len() >= ORA_NODES { fail .Size }
+        let x = ora_offset(t, buf, "x", parent.x)?
+        let y = ora_offset(t, buf, "y", parent.y)?
+        let raw = if t.attr_qualified(buf, "name") is .Some(a) { a.value(buf) } else { "" }
+        let name = if std.text.trim(raw) == "" { "Layer ${doc.next_id}" } else { raw.clone() }
+        let layer = if group {
+            photobleed.engine.Layer.group(name)
+        } else {
+            let src = ora_attr(t, buf, "src", "")
+            if src == "" { fail .Corrupt }
+            let im = ora_image(archive, src, mut budget)?
+            photobleed.engine.Layer.pixel(name, move im, x, y)
+        }
+        layer.parent = parent.id
+        layer.opacity = ora_number(t, buf, "opacity", 1.0)?.clamp(0.0, 1.0)
+        layer.visible = match ora_attr(t, buf, "visibility", "visible") {
+            "visible" => true
+            "hidden" => false
+            _ => fail .Corrupt
+        }
+        layer.locked = ora_flag(t, buf, "edit-locked")?
+        // PhotoCraft locks transparency on its Background by default.
+        if ora_flag(t, buf, "alpha-preserve")? && !layer.locked {
+            if group || parent.id != 0 || name != "Background" { fail .Unsupported("OpenRaster transparency-only lock") }
+        }
+        layer.blend = ora_blend(ora_attr(t, buf, "composite-op", "svg:src-over"))?
+        if group {
+            let isolation = ora_attr(t, buf, "isolation", "")
+            if isolation != "" && isolation != "auto" && isolation != "isolate" { fail .Corrupt }
+            let pass = if parent.explicit { isolation == "auto" } else { isolation != "isolate" && layer.blend == .Normal }
+            if pass { layer.blend = .PassThrough }
+        }
+        let previous = doc.active
+        let id = doc.push_layer(move layer)
+        if !ora_flag(t, buf, "selected")? && previous != 0 { doc.active = previous }
+        if t.kind == .StartTag {
+            if group {
+                let child = OraStack { id: id, x: x, y: y, depth: parent.depth + 1, explicit: parent.explicit }
+                ora_stack(mut scan, archive, child, mut doc, mut budget)?
+            } else { ora_close(mut scan, b"layer")? }
+        }
+    }
+}
+
+fn decode_ora(data: [u8]) -> photobleed.engine.Document needs { Codec } fails { Error } {
+    if data.len() > BYTE_LIMIT { fail .Size }
+    let archive = zip.Archive.from_bytes_with(data, ora_limits(ORA_XML_LIMIT)) ?? fail .Corrupt
+    let mime = archive.bytes("mimetype", ora_limits(16)) ?? fail .Corrupt
+    if mime.view_of() != b"image/openraster" { fail .Format }
+    let stack = archive.bytes("stack.xml", ora_limits(ORA_XML_LIMIT)) ?? fail .Corrupt
+    let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: 524288, max_attributes: 128 })
+    let start = if tag(stack, 0, b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    scan.push(stack[start..])
+    scan.finish()
+    let image = ora_next(mut scan)? ?? fail .Corrupt
+    let buf = scan.buffer()
+    if image.kind != .StartTag || image.qualified(buf) != b"image" { fail .Corrupt }
+    let width = std.num.parse_i32(ora_attr(image, buf, "w", "")) ?? fail .Corrupt
+    let height = std.num.parse_i32(ora_attr(image, buf, "h", "")) ?? fail .Corrupt
+    check_size(width, height)?
+    let doc = photobleed.engine.Document.new(width, height) ?? fail .Size
+    let dpi = ora_number(image, buf, "xres", 0.0)?
+    if dpi > 0.0 && dpi < 1000000.0 { doc.dpi = dpi }
+    let explicit = ora_explicit(ora_attr(image, buf, "version", ""))
+    let root = ora_next(mut scan)? ?? fail .Corrupt
+    if root.qualified(scan.buffer()) != b"stack" || root.kind == .EndTag { fail .Corrupt }
+    let attrs = scan.buffer()
+    if ora_number(root, attrs, "opacity", 1.0)? != 1.0 || ora_attr(root, attrs, "visibility", "visible") != "visible" {
+        fail .Unsupported("OpenRaster root stack opacity or visibility")
+    }
+    let x = ora_offset(root, attrs, "x", 0)?
+    let y = ora_offset(root, attrs, "y", 0)?
+    if root.kind == .StartTag {
+        let budget = OraBudget {}
+        let parent = OraStack { id: 0, x: x, y: y, depth: 1, explicit: explicit }
+        ora_stack(mut scan, archive, parent, mut doc, mut budget)?
+    }
+    ora_close(mut scan, b"image")?
+    if ora_next(mut scan)?.is_some() { fail .Corrupt }
+    // Top-first preorder becomes bottom-first with each parent above its children.
+    doc.layers.reverse()
+    doc
+}

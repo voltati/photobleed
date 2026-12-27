@@ -1,0 +1,207 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft crates/io/src/psd_export/{document,merged}.rs
+namespace photobleed.formats
+
+fn begin_block(mut out: Vec<u8>) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    at
+}
+
+fn end_block(mut out: Vec<u8>, at: u64) {
+    out.put_u32_be(at, (out.len() - at - 4).to_u32())
+}
+
+priv fn bounds(mut out: Vec<u8>, x: i32, y: i32, w: i32, h: i32) {
+    out.push_u32_be(y.to_u32())
+    out.push_u32_be(x.to_u32())
+    out.push_u32_be((y + h).to_u32())
+    out.push_u32_be((x + w).to_u32())
+}
+
+priv fn byte_fraction(value: f32) -> u8 { (value * 255.0 + 0.5).to_u8() }
+
+// The part of the plane that the file stores for a mask: the canvas and what the mask holds past it.
+priv fn mask_rect(m: photobleed.engine.Mask) -> photobleed.engine.Rect fails { Error } {
+    let canvas = photobleed.engine.Rect.new(0, 0, m.width, m.height)
+    let .Some(part) = m.beyond else { return canvas }
+    let p = part.rect
+    if p.is_empty() { return canvas }
+    if part.data.len() != p.w.to_u64() * p.h.to_u64() { fail .Corrupt }
+    if p.x > 10000000 || p.y > 10000000 || p.x < -10000000 || p.y < -10000000 { fail .Size }
+    let all = canvas.union(p)
+    if !photobleed.engine.valid_size(all.w, all.h) { fail .Unsupported("a mask that reaches this far past the canvas in PSD. Save as .pbleed or .pcraft.") }
+    all
+}
+
+priv fn copy_plane(mut to: Vec<u8>, into: photobleed.engine.Rect, from: Vec<u8>, area: photobleed.engine.Rect) {
+    for y in 0..area.h {
+        let at = (area.y - into.y + y).to_u64() * into.w.to_u64() + (area.x - into.x).to_u64()
+        to.copy_from_slice(at, from.view_of(), y.to_u64() * area.w.to_u64(), area.w.to_u64())
+    }
+}
+
+priv fn write_mask_plane(mut out: Vec<u8>, m: photobleed.engine.Mask) fails { Error } {
+    let r = mask_rect(m)?
+    if m.beyond is .Some(part) && !part.rect.is_empty() {
+        let plane = Vec.filled(r.w.to_u64() * r.h.to_u64(), m.outside)
+        copy_plane(mut plane, r, part.data, part.rect)
+        // Last, because the canvas values count where the two overlap.
+        copy_plane(mut plane, r, m.data, photobleed.engine.Rect.new(0, 0, m.width, m.height))
+        write_planes(mut out, plane, r.w, r.h, 0, 1, true, false)?
+    } else { write_planes(mut out, m.data, m.width, m.height, 0, 1, true, false)? }
+}
+
+// A Background without a transparency channel is how Photoshop knows it. That needs opaque pixels and no mask.
+// Any other Background keeps its two locks, which PhotoCraft also goes by.
+priv fn drops_alpha(layer: photobleed.engine.Layer, background: bool) -> bool {
+    if !background || layer.mask.is_some() || layer.image.pixels.len() == 0 { return false }
+    let i = 3u64
+    while i < layer.image.pixels.len() {
+        if layer.image.pixels[i] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+// Channel ids in file order, as the file stores them: colours, transparency, mask.
+priv fn channel_ids(layer: photobleed.engine.Layer, background: bool) -> Vec<u16> {
+    let ids: Vec<u16> = [0, 1, 2]
+    if !drops_alpha(layer, background) { ids.push(65535) }
+    if layer.mask.is_some() { ids.push(65534) }
+    ids
+}
+
+priv fn record(mut out: Vec<u8>, layer: photobleed.engine.Layer, background: bool, ids: Vec<u16>, mut offsets: Vec<u64>) fails { Error } {
+    if !layer.is_pixel() || layer.parent != 0 {
+        fail .Unsupported("PSD groups or adjustment layers. Save as .pbleed to keep these edits.")
+    }
+    let key = layer.blend.psd_key()
+    if photobleed.engine.BlendMode.from_psd_key(key) != .Some(layer.blend) || key.len() != 4 {
+        fail .Unsupported("this blend mode in PSD. Save as .pbleed.")
+    }
+    if layer.name.len() > 65535 || layer.id > 2147483647 { fail .Size }
+    if layer.x > 10000000 || layer.y > 10000000 || layer.x < -10000000 || layer.y < -10000000 { fail .Size }
+    if layer.image.width == 0 && layer.image.height == 0 {
+        // A layer without pixels is an empty rectangle at the origin.
+        bounds(mut out, 0, 0, 0, 0)
+    } else {
+        check_size(layer.image.width, layer.image.height)?
+        bounds(mut out, layer.x, layer.y, layer.image.width, layer.image.height)
+    }
+    out.push_u16_be(ids.len().to_u16())
+    for id in ids {
+        out.push_u16_be(id)
+        offsets.push(begin_block(mut out))
+    }
+    out.push_bytes(b"8BIM")
+    out.push_bytes(key)
+    out.push(byte_fraction(layer.opacity))
+    out.push(if layer.clipped { 1 } else { 0 })
+    out.push((if layer.visible { 8u8 } else { 10u8 }) + (if background { 1u8 } else { 0u8 }))
+    out.push(0)
+    let extra = begin_block(mut out)
+    let mask = begin_block(mut out)
+    if layer.mask is .Some(m) {
+        let r = mask_rect(m)?
+        bounds(mut out, r.x, r.y, r.w, r.h)
+        out.push(m.outside)
+        out.push(if layer.mask_enabled { 0 } else { 2 })
+        out.push_u16_be(0)
+    }
+    end_block(mut out, mask)
+    out.push_u32_be(0)
+    let pascal = out.len()
+    let name: [u8] = layer.name
+    let len = std.num.min(name.len(), 255u64)
+    out.push(len.to_u8())
+    out.push_bytes(name[..len])
+    while (out.len() - pascal) % 4 != 0 { out.push(0) }
+    out.push_bytes(b"8BIMluni")
+    let unicode = begin_block(mut out)
+    let units = std.utf16.utf8_to_utf16(layer.name)
+    out.push_u32_be(units.len().to_u32())
+    for u in units { out.push_u16_be(u) }
+    if units.len() % 2 == 1 { out.push_u16_be(0) }
+    end_block(mut out, unicode)
+    out.push_bytes(b"8BIMlyid")
+    out.push_u32_be(4)
+    out.push_u32_be(layer.id.to_u32())
+    out.push_bytes(b"8BIMiOpa")
+    out.push_u32_be(4)
+    out.push_u32_be(byte_fraction(layer.fill).to_u32() << 24)
+    if layer.locked || background {
+        out.push_bytes(b"8BIMlspf")
+        out.push_u32_be(4)
+        // The high bit locks everything. 1 and 4 lock the transparency and position of a Background.
+        out.push_u32_be((if layer.locked { 0x80000000u32 } else { 0u32 }) + (if background { 5u32 } else { 0u32 }))
+    }
+    end_block(mut out, extra)
+}
+
+fn encode_psd(doc: photobleed.engine.Document, merged: photobleed.engine.Image) -> Vec<u8> fails { Error } {
+    check_size(doc.width, doc.height)?
+    if doc.layers.len() == 0 || doc.layers.len() > 4096 { fail .Size }
+    let out = Vec.new<u8>()
+    out.push_bytes(b"8BPS")
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(4)
+    out.push_u32_be(doc.height.to_u32())
+    out.push_u32_be(doc.width.to_u32())
+    out.push_u16_be(8)
+    out.push_u16_be(3)
+    out.push_u32_be(0)
+    let resources = begin_block(mut out)
+    out.push_bytes(b"8BIM")
+    out.push_u16_be(1005)
+    out.push_u16_be(0)
+    out.push_u32_be(16)
+    for _ in 0..2 {
+        out.push_u32_be((doc.dpi * 65536.0).to_u32())
+        out.push_u16_be(1)
+        out.push_u16_be(1)
+    }
+    out.push_bytes(b"8BIM")
+    out.push_u16_be(1024)
+    out.push_u16_be(0)
+    out.push_u32_be(2)
+    out.push_u16_be((doc.index_of(doc.active) ?? 0).to_u16())
+    end_block(mut out, resources)
+    let section = begin_block(mut out)
+    let info = begin_block(mut out)
+    // Negative count designates the fourth merged channel as transparency.
+    out.push_u16_be((65536 - doc.layers.len()).to_u16())
+    let offsets = Vec.new<u64>()
+    let stored = Vec.new<Vec<u16>>()
+    for n in 0..doc.layers.len() {
+        let layer = doc.layers[n]
+        if layer.mask is .Some(m) && (m.width != doc.width || m.height != doc.height) { fail .Corrupt }
+        let background = n == 0 && layer.background && layer.is_pixel() && !layer.clipped
+        let ids = channel_ids(layer, background)
+        record(mut out, layer, background, ids, mut offsets)?
+        stored.push(move ids)
+    }
+    let i = 0u64
+    for n in 0..doc.layers.len() {
+        let layer = doc.layers[n]
+        for id in stored[n] {
+            let at = out.len()
+            if id == 65534 { if layer.mask is .Some(m) { write_mask_plane(mut out, m)? } }
+            else {
+                let c = if id == 65535 { 3u64 } else { id.to_u64() }
+                write_planes(mut out, layer.image.pixels, layer.image.width, layer.image.height, c, 1, false, false)?
+            }
+            out.put_u32_be(offsets[i], (out.len() - at).to_u32())
+            i += 1
+        }
+    }
+    if out.len() % 2 != 0 { out.push(0) }
+    end_block(mut out, info)
+    out.push_u32_be(0)
+    end_block(mut out, section)
+    write_planes(mut out, merged.pixels, doc.width, doc.height, 0, 4, false, true)?
+    out
+}

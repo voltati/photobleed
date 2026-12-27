@@ -1,0 +1,308 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/compose/src/composite.rs.
+// Renders the layer stack: groups, clipping, masks, adjustment layers, opacity, fill and blend modes.
+namespace photobleed.engine
+
+/// Rows rendered at a time, so a big document needs little float memory.
+priv const BAND: i32 = 64
+
+/// The whole document, straight alpha.
+pub fn Document.composite(d: Document) -> Image { d.composite_rect(d.rect()) }
+
+/// The document under `r`; transparent outside the canvas. Empty when `r` is no valid size.
+pub fn Document.composite_rect(d: Document, r: Rect) -> Image {
+    if !valid_size(r.w, r.h) { return Image.new(0, 0) }
+    let out = Image.new(r.w, r.h)
+    let part = r.intersect(d.rect())
+    if !part.is_empty() && !render_flat(d, r, part, mut out) {
+        render_bands(d, r, part, mut out)
+    }
+    out
+}
+
+priv fn render_bands(d: Document, r: Rect, part: Rect, mut out: Image) {
+    let y: i32 = 0
+    while y < part.h {
+        let band = Rect.new(part.x, part.y + y, part.w, std.num.min(BAND, part.h - y))
+        let buf = clear_pixels(band)
+        render_level(d, 0, band, mut buf)
+        write_pixels(mut out, buf, Rect.new(band.x - r.x, band.y - r.y, band.w, band.h))
+        y = y + BAND
+    }
+}
+
+/// The layer's own pixels (a group's children) scaled to fit `size` a side, without its opacity.
+pub fn Document.layer_thumbnail(d: Document, id: u64, size: i32) -> Image {
+    let i = if d.index_of(id) is .Some(k) { k } else { return Image.new(1, 1) }
+    let l: view Layer = d.layers[i]
+    if l.is_pixel() { return thumbnail(l.image, size) }
+    if !l.is_group() { return Image.new(1, 1) }
+    let out = Image.new(d.width, d.height)
+    let y: i32 = 0
+    while y < d.height {
+        let band = Rect.new(0, y, d.width, std.num.min(BAND, d.height - y))
+        let buf = clear_pixels(band)
+        render_level(d, id, band, mut buf)
+        write_pixels(mut out, buf, band)
+        y = y + BAND
+    }
+    thumbnail(out, size)
+}
+
+/// Premultiplied box average, `size` pixels on the longer side; never enlarged.
+pub fn thumbnail(im: Image, size: i32) -> Image {
+    let longest = std.num.max(im.width, im.height)
+    if longest <= 0 { return Image.new(1, 1) }
+    let side = std.num.clamp(size, 1, longest)
+    let w = std.num.max(((im.width.to_i64() * side.to_i64()) / longest.to_i64()).to_i32(), 1)
+    let h = std.num.max(((im.height.to_i64() * side.to_i64()) / longest.to_i64()).to_i32(), 1)
+    let out = Image.new(w, h)
+    if w == im.width && h == im.height {
+        let dst = out.pixels.view_of_mut()
+        composite_row(im.pixels.view_of(), mut dst)
+        return out
+    }
+    for y in 0..h {
+        let y0 = (y.to_i64() * im.height.to_i64() / h.to_i64()).to_i32()
+        let y1 = std.num.max(((y + 1).to_i64() * im.height.to_i64() / h.to_i64()).to_i32(), y0 + 1)
+        for x in 0..w {
+            let x0 = (x.to_i64() * im.width.to_i64() / w.to_i64()).to_i32()
+            let x1 = std.num.max(((x + 1).to_i64() * im.width.to_i64() / w.to_i64()).to_i32(), x0 + 1)
+            out.set(x, y, box_average(im, x0, y0, x1, y1))
+        }
+    }
+    out
+}
+
+/// Alpha-weighted mean over x0..x1, y0..y1, which must lie in the image.
+priv fn box_average(im: Image, x0: i32, y0: i32, x1: i32, y1: i32) -> Rgba {
+    let n = (x1 - x0).to_u64() * (y1 - y0).to_u64()
+    if x1 - x0 >= 4 && n <= 65535 { return average_small_box(im, x0, y0, x1, y1, n) }
+    let r: u64 = 0
+    let g: u64 = 0
+    let b: u64 = 0
+    let a: u64 = 0
+    for y in y0..y1 {
+        let i = (y.to_u64() * im.width.to_u64() + x0.to_u64()) * 4
+        for _ in x0..x1 {
+            let k = im.pixels[i + 3].to_u64()
+            r = r + im.pixels[i].to_u64() * k
+            g = g + im.pixels[i + 1].to_u64() * k
+            b = b + im.pixels[i + 2].to_u64() * k
+            a = a + k
+            i = i + 4
+        }
+    }
+    if a == 0 { return Rgba.clear() }
+    Rgba { r: ((r + a / 2) / a).to_u8(), g: ((g + a / 2) / a).to_u8(), b: ((b + a / 2) / a).to_u8(), a: ((a + n / 2) / n).to_u8() }
+}
+
+priv fn clear_pixels(r: Rect) -> Vec<Px> { Vec.filled<Px>(r.w.to_u64() * r.h.to_u64(), Px.clear()) }
+
+/// Writes `buf`, the pixels of `at`, into the image.
+priv fn write_pixels(mut im: Image, buf: Vec<Px>, at: Rect) {
+    let k: u64 = 0
+    for y in 0..at.h {
+        let i = ((at.y + y).to_u64() * im.width.to_u64() + at.x.to_u64()) * 4
+        for _ in 0..at.w {
+            let p = buf[k]
+            im.pixels[i] = to_byte(p.r)
+            im.pixels[i + 1] = to_byte(p.g)
+            im.pixels[i + 2] = to_byte(p.b)
+            im.pixels[i + 3] = to_byte(p.a)
+            i = i + 4
+            k = k + 1
+        }
+    }
+}
+
+/// The image's pixels under `r`, which must lie in it (image coordinates).
+priv fn read_pixels(im: Image, r: Rect) -> Vec<Px> {
+    let out = Vec.with_capacity<Px>(r.w.to_u64() * r.h.to_u64())
+    for y in 0..r.h {
+        let i = ((r.y + y).to_u64() * im.width.to_u64() + r.x.to_u64()) * 4
+        for _ in 0..r.w {
+            out.push(Px { r: unit(im.pixels[i]), g: unit(im.pixels[i + 1]), b: unit(im.pixels[i + 2]), a: unit(im.pixels[i + 3]) })
+            i = i + 4
+        }
+    }
+    out
+}
+
+/// Mask coverage 0..1 at a document pixel.
+fn Layer.shows(l: Layer, x: i32, y: i32) -> f32 {
+    if !l.mask_enabled { return 1.0 }
+    if l.mask is .Some(m) { unit(m.at(x, y)) } else { 1.0 }
+}
+
+priv fn Layer.has_mask(l: Layer) -> bool { l.mask_enabled && l.mask is .Some(_) }
+
+/// Composites the children of `parent` (0 is the top level) onto `dst`, the pixels of `r`.
+priv fn render_level(d: Document, parent: u64, r: Rect, mut dst: Vec<Px>) {
+    let level = [i for i in 0..d.layers.len() if d.layers[i].parent == parent]
+    let k: u64 = 0
+    while k < level.len() {
+        let base: view Layer = d.layers[level[k]]
+        // The clipped layers right above belong to this one.
+        let end = k + 1
+        if !(base.kind is .Adjustment(_)) {
+            while end < level.len() && d.layers[level[end]].clipped { end = end + 1 }
+        }
+        if base.visible && base.opacity > 0.0 { render_unit(d, base, level[k + 1..end], r, mut dst) }
+        k = end
+    }
+}
+
+/// One layer with the layers clipped to it.
+priv fn render_unit(d: Document, l: Layer, clips: [u64], r: Rect, mut dst: Vec<Px>) {
+    if l.kind is .Adjustment(adjust) {
+        render_adjustment(l, adjust, r, mut dst)
+        return
+    }
+    if l.is_group() && l.blend == BlendMode.PassThrough && clips.len() == 0 {
+        render_pass_through(d, l, r, mut dst)
+        return
+    }
+    let part = if l.is_group() { r } else { r.intersect(l.bounds()) }
+    if part.is_empty() { return }
+    let src: Vec<Px> = []
+    if l.is_group() {
+        src = clear_pixels(part)
+        render_level(d, l.id, part, mut src)
+    } else if clips.len() > 0 {
+        src = read_pixels(l.image, Rect.new(part.x - l.x, part.y - l.y, part.w, part.h))
+    }
+    for c in clips { render_clip(d, d.layers[c], part, mut src) }
+    let mode = if l.blend == BlendMode.PassThrough { BlendMode.Normal } else { l.blend }
+    let opacity = unit_or(l.opacity, 1.0)
+    let fill = unit_or(l.fill, 1.0)
+    // Only groups and clipping bases need a mutable source buffer. Read ordinary
+    // pixels in place and keep the backdrop in floating point until the final layer.
+    let direct = src.len() == 0
+    let masked = l.has_mask()
+    let bytes = l.image.pixels.view_of()
+    let i: u64 = 0
+    for y in part.y..part.y + part.h {
+        let at = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
+        if direct { i = ((y - l.y).to_u64() * l.image.width.to_u64() + (part.x - l.x).to_u64()) * 4 }
+        for x in part.x..part.x + part.w {
+            let s = if direct {
+                Px { r: unit(bytes[i]), g: unit(bytes[i+1]), b: unit(bytes[i+2]), a: unit(bytes[i+3]) }
+            } else { src[i] }
+            i += if direct { 4u64 } else { 1u64 }
+            if s.a > 0.0 {
+                let k = if masked { opacity * l.shows(x, y) } else { opacity }
+                if mode == BlendMode.Normal && s.a == 1.0 && k == 1.0 && fill == 1.0 {
+                    dst[at] = s
+                } else {
+                    dst[at] = blend_layer(mode, dst[at], s, k, fill, x, y)
+                }
+            }
+            at = at + 1
+        }
+    }
+}
+
+priv fn blend_layer(mode: BlendMode, bd: Px, s: Px, opacity: f32, fill: f32, x: i32, y: i32) -> Px {
+    if mode == BlendMode.Dissolve {
+        return if dissolve_noise(x, y) < s.a * opacity * fill { Px { r: s.r, g: s.g, b: s.b, a: 1.0 } } else { bd }
+    }
+    composite_fill(mode, bd, s, opacity, fill)
+}
+
+/// 0 up to but not including 1, fixed for a document pixel.
+priv fn dissolve_noise(x: i32, y: i32) -> f32 { (pixel_hash(x, y) & 0xffff).to_f32() / 65536.0 }
+
+/// Paints a clipped layer on its base, which keeps its alpha.
+priv fn render_clip(d: Document, l: Layer, part: Rect, mut base: Vec<Px>) {
+    if !l.visible || l.opacity <= 0.0 { return }
+    if l.kind is .Adjustment(adjust) {
+        render_adjustment(l, adjust, part, mut base)
+        return
+    }
+    let src = clear_pixels(part)
+    if l.is_group() {
+        render_level(d, l.id, part, mut src)
+    } else {
+        let own = part.intersect(l.bounds())
+        if own.is_empty() { return }
+        let pixels = read_pixels(l.image, Rect.new(own.x - l.x, own.y - l.y, own.w, own.h))
+        let i: u64 = 0
+        for y in own.y..own.y + own.h {
+            let at = (y - part.y).to_u64() * part.w.to_u64() + (own.x - part.x).to_u64()
+            for _ in 0..own.w {
+                src[at] = pixels[i]
+                at = at + 1
+                i = i + 1
+            }
+        }
+    }
+    let mode = if l.blend == BlendMode.PassThrough { BlendMode.Normal } else { l.blend }
+    let opacity = unit_or(l.opacity, 1.0)
+    let fill = unit_or(l.fill, 1.0)
+    let i: u64 = 0
+    for y in part.y..part.y + part.h {
+        for x in part.x..part.x + part.w {
+            let s = src[i]
+            let bd = base[i]
+            if s.a > 0.0 && bd.a > 0.0 {
+                let k = opacity * l.shows(x, y)
+                if mode == BlendMode.Dissolve {
+                    if dissolve_noise(x, y) < s.a * k * fill { base[i] = Px { r: s.r, g: s.g, b: s.b, a: bd.a } }
+                } else {
+                    base[i] = composite_atop(mode, bd, s, k, fill)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+/// The children blend into the backdrop itself; opacity and mask fade between before and after.
+priv fn render_pass_through(d: Document, l: Layer, r: Rect, mut dst: Vec<Px>) {
+    let opacity = unit_or(l.opacity, 1.0)
+    if opacity >= 1.0 && !l.has_mask() {
+        render_level(d, l.id, r, mut dst)
+        return
+    }
+    let before = dst.slice(0, dst.len())
+    render_level(d, l.id, r, mut dst)
+    let i: u64 = 0
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            dst[i] = mix_px(before[i], dst[i], opacity * l.shows(x, y))
+            i = i + 1
+        }
+    }
+}
+
+/// Premultiplied mix, `k` of `b`.
+priv fn mix_px(a: Px, b: Px, k: f32) -> Px {
+    let ka = a.a * (1.0 - k)
+    let kb = b.a * k
+    let ao = ka + kb
+    if ao <= 0.0 { return Px.clear() }
+    Px { r: (a.r * ka + b.r * kb) / ao, g: (a.g * ka + b.g * kb) / ao, b: (a.b * ka + b.b * kb) / ao, a: ao }
+}
+
+/// Adjusts what is below: the result blends back over it with the backdrop's alpha.
+priv fn render_adjustment(l: Layer, a: Adjust, r: Rect, mut dst: Vec<Px>) {
+    let made = dst.slice(0, dst.len())
+    apply_adjust(a, mut made, r)
+    let mode = if l.blend == BlendMode.PassThrough { BlendMode.Normal } else { l.blend }
+    let strength = unit_or(l.opacity, 1.0) * unit_or(l.fill, 1.0)
+    let i: u64 = 0
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let b = dst[i]
+            if b.a > 0.0 {
+                let k = strength * l.shows(x, y)
+                if mode == BlendMode.Dissolve { k = if dissolve_noise(x, y) < k { 1.0 } else { 0.0 } }
+                let c = if mode == BlendMode.Normal { made[i].rgb() } else { blend_rgb(mode, b.rgb(), made[i].rgb()) }
+                dst[i] = Px { r: lerp(b.r, c.r, k), g: lerp(b.g, c.g, k), b: lerp(b.b, c.b, k), a: b.a }
+            }
+            i = i + 1
+        }
+    }
+}

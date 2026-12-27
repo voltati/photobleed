@@ -1,0 +1,111 @@
+namespace photobleed
+
+// The image menu and adjustment layers share parameters and units.
+fn adjustment(parent: u64, cmd: str) -> Option<engine.Adjust> needs { Dialogs } {
+    match cmd {
+        "Invert" => .Some(.Invert)
+        "Desaturate" => .Some(.Grayscale)
+        "Brightness / contrast…" => {
+            let v = numbers(parent,cmd,[field("Brightness",15,-150,150),field("Contrast",0,-50,100)])?
+            .Some(.BrightnessContrast { brightness: v[0].to_f32(), contrast: v[1].to_f32(), legacy: false })
+        }
+        "Hue / saturation…" => {
+            let v = numbers(parent,cmd,[field("Hue in degrees",0,-180,180),field("Saturation",15,-100,100),field("Lightness",0,-100,100)])?
+            .Some(.HueSaturation { hue: v[0].to_f32(), saturation: v[1].to_f32(), lightness: v[2].to_f32(), colorize: false, ranges: [] })
+        }
+        "Exposure…" => {
+            let v = numbers(parent,cmd,[field("Exposure in tenths of a stop",5,-200,200),field("Offset %",0,-50,50),field("Gamma × 100",100,1,999)])?
+            .Some(.Exposure { exposure: v[0].to_f32()/10.0, offset: v[1].to_f32()/100.0, gamma: v[2].to_f32()/100.0 })
+        }
+        "Vibrance…" => {
+            let v = numbers(parent,cmd,[field("Vibrance",25,-100,100),field("Saturation",0,-100,100)])?
+            .Some(.Vibrance { vibrance: v[0].to_f32(), saturation: v[1].to_f32() })
+        }
+        "Levels…" => {
+            let v = numbers(parent,cmd,[field("Input black",0,0,254),field("Input white",255,1,255),field("Gamma × 100",100,1,999),field("Output black",0,0,255),field("Output white",255,0,255)])?
+            if v[0] >= v[1] {
+                notice(parent,"Input black must be below input white.")
+                return .None
+            }
+            let master = engine.LevelsChannel { in_black: v[0].to_f32()/255.0, in_white: v[1].to_f32()/255.0, gamma: v[2].to_f32()/100.0, out_black: v[3].to_f32()/255.0, out_white: v[4].to_f32()/255.0 }
+            let base = engine.LevelsChannel.identity()
+            .Some(.Levels { master, red: base, green: base, blue: base })
+        }
+        "Posterize…" => {
+            let v = numbers(parent,cmd,[field("Levels",4,2,255)])?
+            .Some(.Posterize { levels: v[0].to_u32() })
+        }
+        "Threshold…" => {
+            let v = numbers(parent,cmd,[field("Threshold",128,0,255)])?
+            .Some(.Threshold { level: v[0].to_f32()/255.0 })
+        }
+        _ => .None
+    }
+}
+
+fn image_edit(parent: u64, mut ed: engine.Editor, cmd: str) needs { Dialogs } fails { engine.EditError } {
+    let id = ed.doc.active
+    match cmd {
+        "Transform…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Width %",100,1,3200),field("Height %",100,1,3200),field("Rotation in degrees",0,-360,360),field("Horizontal offset",0,-30000,30000),field("Vertical offset",0,-30000,30000)]) else { return }
+            let t = engine.Transform { scale_x: v[0].to_f32()/100.0, scale_y: v[1].to_f32()/100.0, degrees: v[2].to_f32(), dx: v[3].to_f32(), dy: v[4].to_f32() }
+            ed.transform_layer(id,t,.Bicubic)?
+        }
+        "Flip layer horizontally" | "Flip layer vertically" => ed.flip_layer(id,cmd == "Flip layer horizontally")?
+        "Image size…" | "Canvas size…" => {
+            let .Some((w,h)) = dimensions(parent,cmd,ed.doc.width,ed.doc.height) else { return }
+            if cmd == "Image size…" { ed.resize_image(w,h,.Bicubic)? }
+            else { ed.resize_canvas(w,h,0.5,0.5)? }
+        }
+        "Crop to selection" => ed.crop_to_selection()?
+        "Rotate right" | "Rotate left" => ed.rotate_canvas(if cmd == "Rotate right" { 1 } else { 3 })?
+        "Flip horizontally" | "Flip vertically" => ed.flip_canvas(cmd == "Flip horizontally")?
+        "Gaussian blur…" | "Box blur…" | "Median…" | "High pass…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Radius in pixels",3,1,if cmd == "Median…" { 25 } else { 250 })]) else { return }
+            let f: engine.Filter = match cmd {
+                "Gaussian blur…" => .GaussianBlur { radius: v[0].to_f32() }
+                "Box blur…" => .BoxBlur { radius: v[0] }
+                "Median…" => .Median { radius: v[0] }
+                _ => .HighPass { radius: v[0].to_f32() }
+            }
+            ed.filter(f)?
+        }
+        "Sharpen" => ed.filter(.Sharpen)?
+        "Find edges" => ed.filter(.FindEdges)?
+        "Unsharp mask…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Amount %",100,1,500),field("Radius in pixels",2,1,250),field("Threshold",0,0,255)]) else { return }
+            ed.filter(.UnsharpMask { amount: v[0].to_f32(), radius: v[1].to_f32(), threshold: v[2] })?
+        }
+        "Mosaic…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Cell size in pixels",12,2,200)]) else { return }
+            ed.filter(.Mosaic { cell: v[0] })?
+        }
+        "Add noise…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Monochrome noise %",5,1,100),field("Random seed",17,0,999999)]) else { return }
+            ed.filter(.AddNoise { amount: v[0].to_f32(), gaussian: true, monochrome: true, seed: v[1].to_u32() })?
+        }
+        "Emboss…" => {
+            let .Some(v) = numbers(parent,cmd,[field("Angle in degrees",135,-180,180),field("Height in pixels",3,1,100),field("Amount %",100,1,500)]) else { return }
+            ed.filter(.Emboss { angle: v[0].to_f32(), height: v[1].to_f32(), amount: v[2].to_f32() })?
+        }
+        "New adjustment…" | "Replace adjustment…" => {
+            let replace = cmd == "Replace adjustment…"
+            if replace {
+                let i = ed.doc.index_of(id) ?? fail .NoLayer
+                if !(ed.doc.layers[i].kind is .Adjustment(_)) {
+                    notice(parent,"Select an adjustment layer first.")
+                    return
+                }
+            }
+            let names = ["Brightness / contrast…","Hue / saturation…","Exposure…","Vibrance…","Levels…","Invert","Posterize…","Threshold…"]
+            let .Some(i) = choose(parent,"Adjustment layer",names,0) else { return }
+            let a = adjustment(parent,names[i]) ?? return
+            let name = a.name()
+            if replace { ed.set_adjustment(id,move a)? }
+            else { let _ = ed.add_adjustment(name,move a)? }
+        }
+        _ => {
+            if adjustment(parent,cmd) is .Some(a) { ed.adjust(a)? }
+        }
+    }
+}

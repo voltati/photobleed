@@ -1,0 +1,264 @@
+namespace photobleed
+
+struct Session {
+    window: Window
+    ui: Ui
+    editor: engine.Editor
+    preview: Preview = Preview {}
+    running: bool = true
+    cursor: i32 = -1
+    title: str = ""
+}
+
+fn Session.cancel(mut s: Session) {
+    s.ui.menu = -1
+    if s.ui.drag is .Paint { s.editor.cancel_stroke() }
+    s.ui.drag = .None
+    s.ui.drag_button = 0
+    s.ui.space = false
+}
+
+fn Session.command(mut s: Session, cmd: str) needs { Desktop } fails { engine.EditError } {
+    let parent = s.window.parent
+    if cmd == "Cancel" { s.cancel(); return }
+    if cmd == "Quit" {
+        if s.ui.drag is .Paint { s.editor.end_stroke(); s.ui.modified = true; s.ui.drag = .None }
+        if discard(parent,s.ui,s.editor.doc) { s.running = false }
+        return
+    }
+    if !(s.ui.drag is .None) { return }
+    s.editor.paper = s.ui.background
+    if s.ui.configure(parent,cmd,s.editor.doc.width,s.editor.doc.height) { return }
+    match cmd {
+        "Open…" | "New…" => {
+            let new_doc = replacement(parent,mut s.ui,s.editor.doc,cmd == "New…")
+            if move new_doc is .Some(doc) {
+                s.editor = engine.Editor.new(move doc)
+                s.preview.update(s.editor.doc,.None)
+            }
+        }
+        "Save" | "Save as…" | "Export…" => write_file(parent,mut s.ui,s.editor.doc,cmd)
+        _ => edit(parent,mut s.editor,mut s.ui,cmd)?
+    }
+}
+
+fn Session.act(mut s: Session, a: Action, button: u32) needs { Desktop } fails { engine.EditError } {
+    s.ui.status = ""
+    if button != 0 { s.ui.drag_button = button }
+    if a is .Menu(index) {
+        s.ui.menu = if s.ui.menu == index { -1 } else { index }
+        return
+    }
+    s.ui.menu = -1
+    let parent = s.window.parent
+    match a {
+        .Command(cmd) | .MenuItem(cmd) => s.command(cmd)?
+        .Tool(t) => {
+            if s.ui.drag is .None { s.ui.tool = t }
+        }
+        .Foreground => { let c = pick(parent,s.ui.foreground); s.ui.set_color(c) }
+        .Background => s.ui.background = pick(parent,s.ui.background)
+        .Swatch(n) => {
+            if button == 3 { s.ui.background = color(n) } else { s.ui.set_color(color(n)) }
+        }
+        .Hue | .Tone => { s.ui.drag = a.clone(); s.ui.change_color(a is .Hue) }
+        .Layer(id) => { s.editor.select_layer(id)?; s.ui.target_mask = false }
+        .Mask(id) => { s.editor.select_layer(id)?; s.ui.target_mask = true; s.ui.tool = .Brush }
+        .Eye(id) => {
+            let i = s.editor.doc.index_of(id) ?? fail .NoLayer
+            let on = !s.editor.doc.layers[i].visible
+            s.editor.set_visible(id,on)?
+        }
+        .Lock(id) => {
+            let i = s.editor.doc.index_of(id) ?? fail .NoLayer
+            let on = !s.editor.doc.layers[i].locked
+            if on && s.editor.doc.is_background(id) {
+                s.editor.unlock_background(id)?
+            } else { s.editor.set_locked(id,on)? }
+        }
+        .History(at) => s.editor.go_to_history(at)?
+        .HistoryTab => {
+            s.ui.history = true
+            let rows = (s.ui.view.h-FOOT-43-320)/30
+            s.ui.scroll = std.num.max(0,s.editor.history_position().to_i32()+1-rows)
+        }
+        .LayersTab => { s.ui.history = false; s.ui.scroll = 0 }
+        .Paint => {
+            s.editor.paper = s.ui.background
+            start_drag(parent,mut s.editor,mut s.ui,button)?
+        }
+        _ => {}
+    }
+}
+
+fn Session.key(mut s: Session, key: u32, ctrl: bool) needs { Desktop } fails { engine.EditError } {
+    if key == 32 { s.ui.space = true; return }
+    if !(s.ui.drag is .None) && key != 0xff1b { return }
+    if !ctrl && !s.ui.alt && key >= 48 && key <= 57 {
+        let opacity = if key == 48 { 100 } else { (key.to_i32()-48)*10 }
+        if s.ui.tool is .Brush | .Eraser | .Gradient {
+            s.ui.opacity = opacity
+        } else {
+            let id = s.editor.doc.active
+            s.editor.set_opacity(id,opacity.to_f32()/100.0)?
+        }
+        return
+    }
+    let a = s.ui.shortcut(key,ctrl)
+    if !(a is .None) { s.act(a,0)? }
+}
+
+fn wheel(mut u: Ui, e: u64) needs { Gtk } {
+    let direction = 0i32
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    if Gtk.direction(e,mut direction) != 0 {
+        dy = if direction == 0 { -1.0 } else { 1.0 }
+    } else { let _ = Gtk.scroll(e,mut dx,mut dy) }
+    if dy == 0.0 || !(u.drag is .None) { return }
+    if u.x >= u.view.w-SIDE && u.y > 310 {
+        u.scroll += if dy > 0.0 { 1 } else { -1 }
+    } else if u.over(u.view.bounds()) {
+        u.view.magnify(u.x.to_f64(),u.y.to_f64(),if dy > 0.0 { 0.8 } else { 1.25 })
+    }
+}
+
+fn Session.release(mut s: Session, button: u32) fails { engine.EditError } {
+    if button != s.ui.drag_button { return }
+    s.ui.drag_button = 0
+    finish_drag(mut s.editor,mut s.ui)?
+}
+
+fn Session.event(mut s: Session, e: u64) needs { Desktop } fails { engine.EditError } {
+    let kind = Gtk.kind(e)
+    let state: u32 = 0
+    let _ = Gtk.state(e,mut state)
+    s.ui.shift = (state & 1) != 0
+    s.ui.alt = (state & 8) != 0
+    let ctrl = (state & 4) != 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let last_x = s.ui.x
+    let last_y = s.ui.y
+    if Gtk.coords(e,mut x,mut y) != 0 {
+        s.ui.x = x.floor().to_i32()
+        s.ui.y = y.floor().to_i32()
+    }
+    match kind {
+        0 => s.command("Quit")?
+        3 => {
+            motion(mut s.editor,mut s.ui,s.ui.x-last_x,s.ui.y-last_y)
+            if s.ui.menu >= 0 && s.ui.target() is .Menu(i) { s.ui.menu = i }
+        }
+        4 => {
+            if !(s.ui.drag is .None) { return }
+            let a = s.ui.target()
+            if s.ui.menu >= 0 && !(a is .Menu(_)) {
+                if !(a is .MenuItem(_)) { s.ui.menu = -1; return }
+            }
+            let button: u32 = 0
+            let _ = Gtk.button(e,mut button)
+            s.act(a,button)?
+        }
+        5 => { if s.ui.target() is .Layer(_) { s.command("Rename layer…")? } }
+        7 => {
+            let button = 0u32
+            if Gtk.button(e,mut button) != 0 { s.release(button)? }
+        }
+        8 | 9 => {
+            let key: u32 = 0
+            let _ = Gtk.key(e,mut key)
+            if kind == 8 { s.key(Gtk.lower(key),ctrl)? }
+            else if key == 32 { s.ui.space = false }
+        }
+        12 => { s.ui.space = false }
+        31 => wheel(mut s.ui,e)
+        _ => {}
+    }
+}
+
+fn Session.process(mut s: Session, event: u64) needs { Desktop } {
+    let id = s.editor.doc.active
+    let dragging = s.ui.drag is .Paint
+    let kind = Gtk.kind(event)
+    try { s.event(event)? } catch { e => s.ui.status = e.message() }
+    if s.ui.target_mask {
+        if s.editor.doc.index_of(s.editor.doc.active) is .Some(i) {
+            if s.editor.doc.layers[i].mask.is_none() { s.ui.target_mask = false }
+        } else { s.ui.target_mask = false }
+    }
+    if id != s.editor.doc.active && !s.ui.history {
+        if s.editor.doc.index_of(s.editor.doc.active) is .Some(i) {
+            let n = (s.editor.doc.layers.len()-i-1).to_i32()
+            let visible = (s.ui.view.h-FOOT-43-357)/46
+            if n < s.ui.scroll || n >= s.ui.scroll+visible { s.ui.scroll = n }
+        }
+        if !(kind == 4 && s.ui.target() is .Mask(_)) { s.ui.target_mask = false }
+    }
+    if s.editor.take_dirty() is .Some(area) {
+        if s.ui.history {
+            let at = s.editor.history_position().to_i32()
+            let rows = (s.ui.view.h-FOOT-43-320)/30
+            s.ui.scroll = std.num.clamp(s.ui.scroll,at+1-rows,at)
+        }
+        let painting = s.ui.drag is .Paint && s.ui.tool is .Brush | .Eraser
+        if !painting && !(kind == 8 && dragging) {
+            s.ui.modified = true
+        }
+        if s.preview.width != s.editor.doc.width || s.preview.height != s.editor.doc.height {
+            s.ui.view.center(s.editor.doc.width,s.editor.doc.height,true)
+        }
+        s.preview.update(s.editor.doc,if painting || (dragging && s.ui.tool is .Brush | .Eraser) { .Some(area) } else { .None })
+    }
+}
+
+fn Session.paint(mut s: Session) needs { Graphics } {
+    let over = s.ui.menu < 0 && s.ui.over(s.ui.view.bounds())
+    let cursor = if !over { 0i32 } else if s.ui.space || s.ui.tool == .Hand { 1 } else if s.ui.tool == .Move { 2 } else { 3 }
+    if cursor != s.cursor {
+        let name = match cursor { 1 => c"grab", 2 => c"move", 3 => c"crosshair", _ => c"default" }
+        let p = Gtk.cursor(Gtk.display(),name)
+        Gtk.pointer(Gtk.native(s.window.area),p)
+        if p != 0 { Gtk.unref(p) }
+        s.cursor = cursor
+    }
+    let title = "${filename(s.ui,s.editor.doc)}   |   Photobleed"
+    if title != s.title { Gtk.title(s.window.parent,"$title\0"); s.title = move title }
+    let labels: Vec<str> = if s.ui.history { s.editor.history_labels() } else { [] }
+    frame(s.window,mut s.ui,s.editor.doc,s.preview,labels,s.editor.history_position())
+}
+
+fn run(path: str) -> u8 needs { Desktop } {
+    if Gtk.init(0,0) == 0 {
+        std.sys.Stdio.eprintln("Photobleed needs a graphical display. Run photobleed --help for batch commands.")
+        return 1
+    }
+    Gtk.prefer_dark(Gtk.settings(),c"gtk-application-prefer-dark-theme",1,0)
+    let w = open_window()
+    defer close_window(w)
+    window_icon(w.parent)
+    let native = false
+    let doc = if path == "" { fresh(960,640) ?? return 1 } else {
+        try { import_document(w.parent,path,mut native)? } catch { e => { std.sys.Stdio.eprintln(formats.describe(e)); notice(w.parent,formats.describe(e)); return 1 } }
+    }
+    let s = Session { window: w, ui: Ui.new(), editor: engine.Editor.new(move doc) }
+    defer s.preview.close()
+    s.ui.path = path.clone()
+    s.ui.native = native
+    s.preview.update(s.editor.doc,.None)
+    s.paint()
+    while s.running {
+        let _ = Gtk.step(1)
+        let repaint = Gtk.width(w.area) != s.ui.view.w || Gtk.height(w.area) != s.ui.view.h
+        loop {
+            let event = Gtk.pop(w.queue)
+            if event == 0 { break }
+            s.process(event)
+            Gtk.free_event(event)
+            if !s.running { break }
+            repaint = true
+        }
+        if repaint && s.running { s.paint() }
+    }
+    0
+}

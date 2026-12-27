@@ -1,0 +1,242 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/doc/src/lib.rs, crates/doc/src/adjust.rs.
+// Shared value types: rectangles, colours, pixel planes, masks and errors.
+namespace photobleed.engine
+
+/// Pixel rectangle; `w` or `h` <= 0 is empty.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgba { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum EditError { BadSize, NoLayer, LastLayer, Locked, NotPixel, NoSelection, BadArgument, NothingToUndo, NothingToRedo }
+
+pub fn EditError.message(e: EditError) -> str {
+    match e {
+        .BadSize => "the size is out of range (1 to 30000 pixels a side, 268 megapixels in all)",
+        .NoLayer => "no such layer",
+        .LastLayer => "a document must keep at least one layer",
+        .Locked => "the layer is locked",
+        .NotPixel => "the layer holds no pixels",
+        .NoSelection => "nothing is selected",
+        .BadArgument => "an argument is out of range",
+        .NothingToUndo => "nothing to undo",
+        .NothingToRedo => "nothing to redo",
+    }
+}
+
+pub fn Rgba.black() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 255 } }
+pub fn Rgba.white() -> Rgba { Rgba { r: 255, g: 255, b: 255, a: 255 } }
+pub fn Rgba.clear() -> Rgba { Rgba { r: 0, g: 0, b: 0, a: 0 } }
+
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x: x, y: y, w: w, h: h } }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+
+/// Keeps every coordinate far enough from the i32 limits that sums cannot overflow.
+priv fn coord(v: i32) -> i32 { std.num.clamp(v, -100000000, 100000000) }
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() || b.is_empty() { return Rect.new(0, 0, 0, 0) }
+    let x0 = std.num.max(coord(a.x), coord(b.x))
+    let y0 = std.num.max(coord(a.y), coord(b.y))
+    let x1 = std.num.min(coord(a.x) + coord(a.w), coord(b.x) + coord(b.w))
+    let y1 = std.num.min(coord(a.y) + coord(a.h), coord(b.y) + coord(b.h))
+    if x1 <= x0 || y1 <= y0 { return Rect.new(0, 0, 0, 0) }
+    Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Smallest rectangle holding both; an empty one adds nothing.
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = std.num.min(coord(a.x), coord(b.x))
+    let y0 = std.num.min(coord(a.y), coord(b.y))
+    let x1 = std.num.max(coord(a.x) + coord(a.w), coord(b.x) + coord(b.w))
+    let y1 = std.num.max(coord(a.y) + coord(a.h), coord(b.y) + coord(b.h))
+    Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Row-major straight-alpha RGBA8, origin top left.
+pub struct Image { pub width: i32, pub height: i32, pub pixels: Vec<u8> }
+
+/// One byte per pixel, document sized; 255 is selected or visible.
+pub struct Mask {
+    pub width: i32,
+    pub height: i32,
+    pub data: Vec<u8>,
+    /// A layer mask's value past the canvas, but for `beyond`. Selections end at the canvas.
+    pub outside: u8 = 0,
+    /// The values past the canvas that differ from `outside`.
+    pub beyond: Option<MaskPart> = .None,
+}
+
+/// Mask values under `rect`, in document coordinates, row by row.
+pub struct MaskPart { pub rect: Rect, pub data: Vec<u8> }
+
+/// True for 1 to 30000 pixels a side and at most 2^28 pixels.
+pub fn valid_size(w: i32, h: i32) -> bool {
+    w > 0 && h > 0 && w <= 30000 && h <= 30000 && w.to_u64() * h.to_u64() <= 268435456
+}
+
+/// Transparent image; a negative side counts as 0.
+pub fn Image.new(width: i32, height: i32) -> Image {
+    let w = std.num.max(width, 0)
+    let h = std.num.max(height, 0)
+    Image { width: w, height: h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0) }
+}
+
+pub fn Image.filled(w: i32, h: i32, c: Rgba) -> Image {
+    let im = Image.new(w, h)
+    let n = im.pixels.len()
+    let i: u64 = 0
+    while i < n {
+        im.pixels[i] = c.r
+        im.pixels[i + 1] = c.g
+        im.pixels[i + 2] = c.b
+        im.pixels[i + 3] = c.a
+        i = i + 4
+    }
+    im
+}
+
+pub fn Image.from_rgba(w: i32, h: i32, move pixels: Vec<u8>) -> Image fails { EditError } {
+    if !valid_size(w, h) || pixels.len() != w.to_u64() * h.to_u64() * 4 { fail EditError.BadSize }
+    Image { width: w, height: h, pixels: move pixels }
+}
+
+pub fn Image.duplicate(im: Image) -> Image {
+    Image { width: im.width, height: im.height, pixels: im.pixels.slice(0, im.pixels.len()) }
+}
+
+/// Transparent outside the image.
+pub fn Image.get(im: Image, x: i32, y: i32) -> Rgba {
+    if x < 0 || y < 0 || x >= im.width || y >= im.height { return Rgba.clear() }
+    let i = (y.to_u64() * im.width.to_u64() + x.to_u64()) * 4
+    Rgba { r: im.pixels[i], g: im.pixels[i + 1], b: im.pixels[i + 2], a: im.pixels[i + 3] }
+}
+
+/// Does nothing outside the image.
+pub fn Image.set(mut im: Image, x: i32, y: i32, c: Rgba) {
+    if x < 0 || y < 0 || x >= im.width || y >= im.height { return }
+    let i = (y.to_u64() * im.width.to_u64() + x.to_u64()) * 4
+    im.pixels[i] = c.r
+    im.pixels[i + 1] = c.g
+    im.pixels[i + 2] = c.b
+    im.pixels[i + 3] = c.a
+}
+
+/// The part of `im` under `r`; transparent where `r` leaves the image.
+pub fn Image.cropped(im: Image, r: Rect) -> Image {
+    let out = Image.new(r.w, r.h)
+    let part = r.intersect(Rect.new(0, 0, im.width, im.height))
+    for row in 0..part.h {
+        let from = ((part.y + row).to_u64() * im.width.to_u64() + part.x.to_u64()) * 4
+        let at = ((part.y - r.y + row).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()) * 4
+        copy_bytes(mut out.pixels, at, im.pixels, from, part.w.to_u64() * 4)
+    }
+    out
+}
+
+/// Tight box around the pixels with any alpha; empty when there are none.
+pub fn Image.content_bounds(im: Image) -> Rect {
+    bounds_of(im.pixels.view_of(), im.width.to_u64(), im.height.to_u64(), 4)
+}
+
+/// Tight box around the non-zero values among the last bytes of `step` byte cells, `w` by `h` of them.
+/// Each row is read from both ends, only as far as it could widen the box.
+priv fn bounds_of(data: [u8], w: u64, h: u64, step: u64) -> Rect {
+    let x0 = w
+    let x1: u64 = 0
+    let y0 = h
+    let y1: u64 = 0
+    for y in 0..h {
+        let row = data[y * w * step..(y + 1) * w * step]
+        let x: u64 = 0
+        while x < x0 && row[x * step + step - 1] == 0 { x = x + 1 }
+        // Nothing left of the box, which a later part of the row may still reach past.
+        let hit = x < x0
+        if hit { x0 = x }
+        let end = w
+        while end > x1 && row[end * step - 1] == 0 { end = end - 1 }
+        if end > x1 { x1 = end; hit = true }
+        if !hit {
+            let i = x0
+            while i < x1 && row[i * step + step - 1] == 0 { i = i + 1 }
+            hit = i < x1
+        }
+        if hit {
+            y0 = std.num.min(y0, y)
+            y1 = y + 1
+        }
+    }
+    if y1 == 0 { return Rect.new(0, 0, 0, 0) }
+    Rect.new(x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
+}
+
+/// `v` everywhere, also past the canvas.
+pub fn Mask.filled(width: i32, height: i32, v: u8) -> Mask {
+    let w = std.num.max(width, 0)
+    let h = std.num.max(height, 0)
+    Mask { width: w, height: h, data: Vec.filled<u8>(w.to_u64() * h.to_u64(), v), outside: v }
+}
+
+pub fn Mask.duplicate(m: Mask) -> Mask {
+    Mask { width: m.width, height: m.height, data: m.data.slice(0, m.data.len()), outside: m.outside, beyond: m.beyond.clone() }
+}
+
+/// 0 outside the mask. [Mask.at] reads past the canvas.
+pub fn Mask.get(m: Mask, x: i32, y: i32) -> u8 {
+    if x < 0 || y < 0 || x >= m.width || y >= m.height { return 0 }
+    m.data[y.to_u64() * m.width.to_u64() + x.to_u64()]
+}
+
+pub fn Mask.set(mut m: Mask, x: i32, y: i32, v: u8) {
+    if x < 0 || y < 0 || x >= m.width || y >= m.height { return }
+    m.data[y.to_u64() * m.width.to_u64() + x.to_u64()] = v
+}
+
+pub fn Mask.invert(mut m: Mask) {
+    for i in 0..m.data.len() { m.data[i] = 255 - m.data[i] }
+    m.outside = 255 - m.outside
+    let held: Option<MaskPart> = std.mem.replace(mut m.beyond, .None)
+    if move held is .Some(p) {
+        for i in 0..p.data.len() { p.data[i] = 255 - p.data[i] }
+        m.beyond = .Some(move p)
+    }
+}
+
+/// Tight box around the non-zero values.
+pub fn Mask.bounds(m: Mask) -> Rect {
+    bounds_of(m.data.view_of(), m.width.to_u64(), m.height.to_u64(), 1)
+}
+
+/// The values under `r`, `outside` where `r` leaves the canvas. Does not look at `beyond`.
+pub fn Mask.cropped(m: Mask, r: Rect, outside: u8) -> Mask {
+    let out = Mask.filled(r.w, r.h, outside)
+    let part = r.intersect(Rect.new(0, 0, m.width, m.height))
+    for row in 0..part.h {
+        let from = (part.y + row).to_u64() * m.width.to_u64() + part.x.to_u64()
+        let at = (part.y - r.y + row).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
+        copy_bytes(mut out.data, at, m.data, from, part.w.to_u64())
+    }
+    out
+}
+
+priv fn unit(v: u8) -> f32 { v.to_f32() / 255.0 }
+
+/// 0..1 to 0..255, rounding half up; upstream `(v.clamp(0,1)*255+0.5) as u8`.
+priv fn to_byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn unit_or(v: f32, other: f32) -> f32 { if v == v { v.clamp(0.0, 1.0) } else { other } }
+
+priv fn copy_bytes(mut to: Vec<u8>, at: u64, from: Vec<u8>, start: u64, count: u64) {
+    to.copy_from_slice(at, from.view_of(), start, count)
+}

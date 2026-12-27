@@ -1,0 +1,71 @@
+namespace photobleed.formats
+
+test "Native project retains adjustment parameters, group, mask, active layer and selection" {
+    let d = photobleed.engine.Document.with_background(8, 3, photobleed.engine.Rgba.black())?
+    d.selection = .Some(move photobleed.engine.Mask.filled(8, 3, 70))
+    let adj = photobleed.engine.Layer.adjustment("Exposure", move photobleed.engine.Adjust.Exposure { exposure: 2.5, offset: 0.1, gamma: 1.2 })
+    adj.mask = .Some(move photobleed.engine.Mask.filled(8, 3, 88))
+    let id = d.push_layer(move adj)
+    let group = d.push_layer(move photobleed.engine.Layer.group("Photo"))
+    d.layers[1].parent = group
+    d.active = id
+    let raw = encode_project(d)?
+    let decoded = decode_project(raw)?
+    assert decoded.active == id && decoded.layers[1].parent == group
+    assert decoded.layers[1].kind is .Adjustment(a) && a is .Exposure { exposure, .. } && exposure == 2.5
+    assert decoded.layers[1].mask is .Some(m) && m.get(3, 1) == 88
+    assert decoded.selection is .Some(s) && s.get(1, 0) == 70
+    assert decoded.layers[2].is_group()
+    assert (try encode_psd(d, d.layers[0].image)).is_err()
+    raw[12] = raw[12] ^ 1
+    assert (try decode_project(raw)).is_err()
+}
+
+test "Native save keeps an empty pixel layer and compresses a full canvas" {
+    let d = photobleed.engine.Document.with_background(512, 96, photobleed.engine.Rgba.white())?
+    d.add_image("Empty", move photobleed.engine.Image.new(0, 0), 0, 0)
+    let bytes = encode_project(d)?
+    assert bytes.len() < 10000
+    let restored = decode_project(bytes)?
+    assert restored.layers.len() == 2 && restored.layers[1].image.width == 0
+    assert restored.layers[0].image.get(511, 95) == photobleed.engine.Rgba.white()
+    check_size(10000, 7000)?
+}
+
+test "Project v3 keeps mask pixels across a move off canvas, save, reopen and move back" {
+    let d = photobleed.engine.Document.new_canvas(10, 5, photobleed.engine.Rgba.white())?
+    let id = d.add_image("Ink", move photobleed.engine.Image.new(10, 5), 0, 0)
+    let mask = photobleed.engine.Mask.filled(10, 5, 255)
+    mask.set(0, 0, 77)
+    mask.set(8, 3, 0)
+    d.layers[1].mask = .Some(move mask)
+    let ed = photobleed.engine.Editor.new(move d)
+    ed.move_layer(id, -40, 2)?
+    let bytes = encode_project(ed.doc)?
+    assert bytes[7] == 3
+    let reopened = photobleed.engine.Editor.new(move decode_project(bytes)?)
+    assert reopened.doc.is_background(reopened.doc.layers[0].id)
+    assert reopened.doc.layers[1].mask is .Some(m) && m.spills() && m.at(-40, 2) == 77 && m.at(-32, 5) == 0 && m.at(-99, 2) == 255
+    reopened.move_layer(id, 40, -2)?
+    assert reopened.doc.layers[1].mask is .Some(m) && !m.spills() && m.get(0, 0) == 77 && m.get(8, 3) == 0 && m.outside == 255
+}
+
+test "Project v3 rejects inconsistent mask extents and bounds decoded storage" {
+    let d = photobleed.engine.Document.with_background(2, 2, photobleed.engine.Rgba.white())?
+    let m = photobleed.engine.Mask.filled(2, 2, 0)
+    m.beyond = .Some(move photobleed.engine.MaskPart { rect: photobleed.engine.Rect.new(5, 5, 2, 2), data: [1, 2] })
+    d.layers[0].mask = .Some(move m)
+    assert (try encode_project(d)).is_err()
+    assert (try part_size(-200000000, 0, 1, 2)).is_err()
+    assert (try part_size(0, 0, 30000, 30000)).is_err()
+}
+
+test "The v2 reader infers the legacy mask border and leaves an ordinary Background unlocked" {
+    // Produced by the previous encoder on a 2 by 3 canvas with a Reveal All mask.
+    let encoded = "UEJMRAAAAAIAAABmeyJuYW1lIjoiVW50aXRsZWQiLCJ3aWR0aCI6MiwiaGVpZ2h0IjozLCJkcGkiOjcyLjAsImFjdGl2ZSI6MSwibmV4dF9pZCI6MiwiY291bnQiOjEsInNlbGVjdGlvbiI6ZmFsc2V9AAAAwHsiaWQiOjEsIm5hbWUiOiJCYWNrZ3JvdW5kIiwicGFyZW50IjowLCJ4IjowLCJ5IjowLCJ3aWR0aCI6MiwiaGVpZ2h0IjozLCJtYXNrIjp0cnVlLCJtYXNrX2VuYWJsZWQiOnRydWUsInZpc2libGUiOnRydWUsImxvY2tlZCI6ZmFsc2UsImNsaXBwZWQiOmZhbHNlLCJvcGFjaXR5IjoxLjAsImZpbGwiOjEuMCwiYmxlbmQiOiJOb3JtYWwifQAAAAciUGl4ZWwiAAAAAEBggP9AYID/QGCA/0BggP9AYID/QGCA/wAAAAD////////Giry1"
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)?
+    let restored = decode_project(raw)?
+    assert !restored.layers[0].background && !restored.layers[0].locked
+    assert restored.layers[0].mask is .Some(m) && m.outside == 255 && !m.spills()
+    assert restored.composite().get(1, 2).g == 96
+}

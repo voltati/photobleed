@@ -1,0 +1,107 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Fast paths for the compositor ported from storytold/photocraft 0766dece.
+namespace photobleed.engine
+
+/// When true the sole layer already contains the full opaque composite.
+/// Check every alpha byte. Even a Background can contain transparency, and
+/// the compositor discards hidden RGB at zero alpha.
+pub fn Document.has_opaque_flat_layer(d: Document) -> bool {
+    if d.layers.len() != 1 || !valid_size(d.width, d.height) { return false }
+    let l: view Layer = d.layers[0]
+    if !l.visible || !l.is_pixel() || l.parent != 0 || l.clipped || l.mask is .Some(_) { return false }
+    if l.opacity != 1.0 || l.fill != 1.0 || l.blend != .Normal || l.bounds() != d.rect() { return false }
+    l.image.pixels.len() == d.width.to_u64() * d.height.to_u64() * 4 && opaque_under(l, d.rect())
+}
+
+/// Check only the pixels that need to be opaque before doing any blend work.
+/// A transparent pixel in the last row then costs one scan, never a second blend.
+priv fn opaque_under(base: Layer, area: Rect) -> bool {
+    if area.intersect(base.bounds()) != area { return false }
+    let bytes = base.image.pixels.view_of()
+    let alpha = std.simd.u32x8.splat(0xff000000)
+    for y in area.y..area.y + area.h {
+        let i = ((y - base.y).to_u64() * base.image.width.to_u64() + (area.x - base.x).to_u64()) * 4
+        let end = i + area.w.to_u64() * 4
+        while i + 32 <= end {
+            if ((std.simd.u32x8.load(bytes, i) & alpha) != alpha).bitmask() != 0 { return false }
+            i += 32
+        }
+        while i < end {
+            if bytes[i + 3] != 255 { return false }
+            i += 4
+        }
+    }
+    true
+}
+
+/// Eight pixels at a time, carrying their RGB in floats through every layer.
+/// The bottom layer covers the region and is opaque, so alpha stays at one.
+priv fn draw_stack(d: Document, first: u64, r: Rect, part: Rect, mut out: Image) -> bool {
+    let base: view Layer = d.layers[first]
+    if part.w < 8 || base.blend == BlendMode.Dissolve || base.opacity < 1.0 || base.fill < 1.0 { return false }
+    if base.mask_enabled && base.mask is .Some(_) { return false }
+    let layers: Vec<u64> = []
+    for i in first + 1..d.layers.len() {
+        let l: view Layer = d.layers[i]
+        if l.parent != 0 || !l.visible || !(l.opacity > 0.0) { continue }
+        if l.clipped || !l.is_pixel() { return false }
+        let area = part.intersect(l.bounds())
+        if area.is_empty() { continue }
+        if !span_mode(l.blend) { return false }
+        if l.mask_enabled && l.mask is .Some(m) {
+            if part.x + part.w > m.width || part.y + part.h > m.height { return false }
+        }
+        layers.push(i)
+    }
+    if !opaque_under(base, part) { return false }
+    let dst = out.pixels.view_of_mut()
+    let full = std.simd.u32x8.splat(0xff000000)
+    for y in part.y..part.y + part.h {
+        let x = part.x
+        while x < part.x + part.w {
+            // Overlap the last block on odd widths. Inputs never alias the result.
+            x = std.num.min(x, part.x + part.w - 8)
+            let bottom = stack_pixels(base, x, y)
+            let red = channel8(bottom, 0)
+            let green = channel8(bottom, 8)
+            let blue = channel8(bottom, 16)
+            for i in layers {
+                let l: view Layer = d.layers[i]
+                if x + 8 <= l.x || y < l.y || x - l.x >= l.image.width || y - l.y >= l.image.height { continue }
+                let s = stack_pixels(l, x, y)
+                if ((s & full) != std.simd.u32x8.splat(0)).bitmask() == 0 { continue }
+                let k = std.simd.f32x8.splat(unit_or(l.opacity, 1.0))
+                if l.mask_enabled && l.mask is .Some(m) {
+                    k = k * mask8(m.data.view_of(), y.to_u64() * m.width.to_u64() + x.to_u64())
+                }
+                let a = channel8(s, 24) * (k * std.simd.f32x8.splat(unit_or(l.fill, 1.0)))
+                red = composite_mix8(red, s, a, l.blend, 0)
+                green = composite_mix8(green, s, a, l.blend, 8)
+                blue = composite_mix8(blue, s, a, l.blend, 16)
+            }
+            let at = ((y - r.y).to_u64() * r.w.to_u64() + (x - r.x).to_u64()) * 4
+            let p = full | pack8(red, 0) | pack8(green, 8) | pack8(blue, 16)
+            std.simd.u32x8.store(p, mut dst, at)
+            x += 8
+        }
+    }
+    true
+}
+
+/// A row known to overlap a layer. Pad the left and right edges with clear pixels.
+priv fn stack_pixels(l: Layer, x: i32, y: i32) -> simd<u32, 8> {
+    let bytes = l.image.pixels.view_of()
+    let start = (y - l.y).to_u64() * l.image.width.to_u64()
+    let col = x - l.x
+    if col >= 0 && col + 8 <= l.image.width {
+        return std.simd.u32x8.load(bytes, (start + col.to_u64()) * 4)
+    }
+    let pixels: [u32; 8] = [0,0,0,0,0,0,0,0]
+    for j in 0i32..8 {
+        if col + j >= 0 && col + j < l.image.width {
+            pixels[j.to_u64()] = std.bytes.load_u32_le(bytes, (start + (col + j).to_u64()) * 4)
+        }
+    }
+    std.simd.u32x8.from_array(pixels)
+}

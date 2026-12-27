@@ -1,0 +1,209 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Fast paths for the compositor ported from storytold/photocraft 0766dece.
+namespace photobleed.engine
+
+/// The caller has cleared the whole result, including any area outside the canvas.
+priv fn render_flat(d: Document, r: Rect, part: Rect, mut out: Image) -> bool {
+    let first = d.layers.len()
+    let second = d.layers.len()
+    for i in 0..d.layers.len() {
+        let l: view Layer = d.layers[i]
+        if l.parent != 0 || !l.visible || !(l.opacity > 0.0) { continue }
+        if l.clipped || !l.is_pixel() { return false }
+        if part.intersect(l.bounds()).is_empty() { continue }
+        if first == d.layers.len() { first = i }
+        else if second == d.layers.len() { second = i }
+        else { return draw_stack(d, first, r, part, mut out) }
+    }
+    if first == d.layers.len() { return true }
+    let base: view Layer = d.layers[first]
+    if base.blend == BlendMode.Dissolve { return false }
+    if base.opacity < 1.0 || base.fill < 1.0 || (base.mask_enabled && base.mask is .Some(_)) {
+        return second == d.layers.len() && draw_span_layer(base, r, part, true, mut out)
+    }
+    if second < d.layers.len() {
+        let top: view Layer = d.layers[second]
+        if !span_mode(top.blend) || !opaque_under(base, part.intersect(top.bounds())) { return false }
+    }
+    copy_layer(base, r, part, mut out)
+    second == d.layers.len() || draw_span_layer(d.layers[second], r, part, false, mut out)
+}
+
+priv fn copy_layer(base: Layer, r: Rect, part: Rect, mut out: Image) {
+    let area = part.intersect(base.bounds())
+    let src = base.image.pixels.view_of()
+    let dst = out.pixels.view_of_mut()
+    let start = ((area.y - base.y).to_u64() * base.image.width.to_u64() + (area.x - base.x).to_u64()) * 4
+    let at = ((area.y - r.y).to_u64() * r.w.to_u64() + (area.x - r.x).to_u64()) * 4
+    let n = area.w.to_u64() * 4
+    for _ in 0..area.h {
+        composite_row(src[start..start + n], mut dst[at..at + n])
+        start += base.image.width.to_u64() * 4
+        at += r.w.to_u64() * 4
+    }
+}
+
+/// On a clear backdrop, every ordinary blend leaves the source colour alone.
+/// The straight-alpha compositor skips zero-alpha samples, discarding hidden RGB.
+priv fn composite_row(src: [u8], mut dst: [u8]) {
+    let i: u64 = 0
+    // Blood targets use little-endian words, with alpha in the high byte.
+    let alpha = std.simd.u32x8.splat(0xff000000)
+    let zero = std.simd.u32x8.splat(0)
+    while i + 32 <= src.len() {
+        let p = std.simd.u32x8.load(src, i)
+        let result = std.simd.u32x8.select((p & alpha) == zero, zero, p)
+        std.simd.u32x8.store(result, mut dst, i)
+        i += 32
+    }
+    while i < src.len() {
+        if src[i + 3] != 0 { std.bytes.store_u32_le_slice(mut dst, i, std.bytes.load_u32_le(src, i)) }
+        i += 4
+    }
+}
+
+priv fn span_mode(m: BlendMode) -> bool {
+    m == BlendMode.Normal || m == BlendMode.Multiply || m == BlendMode.Screen
+}
+
+/// A single scaled layer or a second layer over an opaque backdrop. No rounding
+/// between layers: the backdrop must be byte-exact wherever the upper layer lands.
+priv fn draw_span_layer(l: Layer, r: Rect, part: Rect, clear: bool, mut out: Image) -> bool {
+    if !span_mode(l.blend) { return false }
+    let area = part.intersect(l.bounds())
+    if l.mask_enabled && l.mask is .Some(m) {
+        if area.x + area.w > m.width || area.y + area.h > m.height { return false }
+        return draw_rows(l, r, area, clear, m.data.view_of(), m.width, mut out)
+    }
+    draw_rows(l, r, area, clear, l.image.pixels[0..0], 0, mut out)
+}
+
+priv fn draw_rows(l: Layer, r: Rect, area: Rect, clear: bool, mask: [u8], stride: i32, mut out: Image) -> bool {
+    let opacity = unit_or(l.opacity, 1.0)
+    let fill = unit_or(l.fill, 1.0)
+    // Keep reciprocals of tiny alpha values on the original floating point path.
+    if opacity * fill < 0.000000000001 { return false }
+    let src = l.image.pixels.view_of()
+    let dst = out.pixels.view_of_mut()
+    let start = ((area.y - l.y).to_u64() * l.image.width.to_u64() + (area.x - l.x).to_u64()) * 4
+    let at = ((area.y - r.y).to_u64() * r.w.to_u64() + (area.x - r.x).to_u64()) * 4
+    let n = area.w.to_u64() * 4
+    for y in area.y..area.y + area.h {
+        let mi = (y.to_u64() * stride.to_u64() + area.x.to_u64())
+        draw_row(src[start..start + n], mut dst[at..at + n], mask, mi, l.blend, opacity, fill, clear)
+        start += l.image.width.to_u64() * 4
+        at += r.w.to_u64() * 4
+    }
+    true
+}
+
+@inline(always)
+priv fn channel8(p: simd<u32, 8>, shift: u32) -> simd<f32, 8> {
+    let values = (p >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(255)
+    std.simd.u32x8.to_f32(values) / std.simd.f32x8.splat(255.0)
+}
+
+@inline(always)
+priv fn pack8(c: simd<f32, 8>, shift: u32) -> simd<u32, 8> {
+    let rounded = c * std.simd.f32x8.splat(255.0) + std.simd.f32x8.splat(0.5)
+    std.simd.f32x8.to_u32(rounded) << std.simd.u32x8.splat(shift)
+}
+
+@inline(always)
+priv fn composite_mix8(base: simd<f32, 8>, s: simd<u32, 8>, a: simd<f32, 8>, mode: BlendMode, shift: u32) -> simd<f32, 8> {
+    let src = channel8(s, shift)
+    let color = match mode {
+        .Multiply => base * src,
+        .Screen => base + src - base * src,
+        _ => src,
+    }
+    (std.simd.f32x8.splat(1.0) - a) * base + a * color
+}
+
+@inline(always)
+priv fn mask8(mask: [u8], j: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        unit(mask[j]), unit(mask[j+1]), unit(mask[j+2]), unit(mask[j+3]),
+        unit(mask[j+4]), unit(mask[j+5]), unit(mask[j+6]), unit(mask[j+7]),
+    ])
+}
+
+priv fn draw_row(src: [u8], mut dst: [u8], mask: [u8], mi: u64, mode: BlendMode, opacity: f32, fill: f32, clear: bool) {
+    let i: u64 = 0
+    let full = std.simd.u32x8.splat(0xff000000)
+    while i + 32 <= src.len() {
+        let s = std.simd.u32x8.load(src, i)
+        let k = std.simd.f32x8.splat(opacity)
+        if mask.len() > 0 { k = k * mask8(mask, mi + i / 4) }
+        let a = channel8(s, 24) * (k * std.simd.f32x8.splat(fill))
+        if clear {
+            // Positive alpha can round to byte zero while still retaining RGB.
+            let p = (s & std.simd.u32x8.splat(0x00ffffff)) | pack8(a, 24)
+            let result = std.simd.u32x8.select(a == std.simd.f32x8.splat(0.0), std.simd.u32x8.splat(0), p)
+            std.simd.u32x8.store(result, mut dst, i)
+        } else {
+            let d = std.simd.u32x8.load(dst, i)
+            let red = composite_mix8(channel8(d, 0), s, a, mode, 0)
+            let green = composite_mix8(channel8(d, 8), s, a, mode, 8)
+            let blue = composite_mix8(channel8(d, 16), s, a, mode, 16)
+            let p = full | pack8(red, 0) | pack8(green, 8) | pack8(blue, 16)
+            std.simd.u32x8.store(p, mut dst, i)
+        }
+        i += 32
+    }
+    while i < src.len() {
+        let s = Px { r: unit(src[i]), g: unit(src[i+1]), b: unit(src[i+2]), a: unit(src[i+3]) }
+        let d = Px { r: unit(dst[i]), g: unit(dst[i+1]), b: unit(dst[i+2]), a: unit(dst[i+3]) }
+        let coverage = if mask.len() > 0 { unit(mask[mi + i / 4]) } else { 1.0 }
+        let p = composite_fill(mode, d, s, opacity * coverage, fill).to_rgba()
+        dst[i] = p.r
+        dst[i+1] = p.g
+        dst[i+2] = p.b
+        dst[i+3] = p.a
+        i += 4
+    }
+}
+
+/// Four samples per load. At most 65535 samples keeps 255 * 255 * n and
+/// the half-alpha rounding bias within u32. Larger boxes use u64 sums.
+priv fn average_small_box(im: Image, x0: i32, y0: i32, x1: i32, y1: i32, n: u64) -> Rgba {
+    let vr = std.simd.u32x4.splat(0)
+    let vg = std.simd.u32x4.splat(0)
+    let vb = std.simd.u32x4.splat(0)
+    let va = std.simd.u32x4.splat(0)
+    let byte = std.simd.u32x4.splat(255)
+    let r: u32 = 0
+    let g: u32 = 0
+    let b: u32 = 0
+    let a: u32 = 0
+    let pixels = im.pixels.view_of()
+    for y in y0..y1 {
+        let i = (y.to_u64() * im.width.to_u64() + x0.to_u64()) * 4
+        let end = i + (x1 - x0).to_u64() * 4
+        while i + 16 <= end {
+            let p = std.simd.u32x4.load(pixels, i)
+            let k = p >> std.simd.u32x4.splat(24)
+            vr = vr + (p & byte) * k
+            vg = vg + ((p >> std.simd.u32x4.splat(8)) & byte) * k
+            vb = vb + ((p >> std.simd.u32x4.splat(16)) & byte) * k
+            va = va + k
+            i += 16
+        }
+        while i < end {
+            let k = pixels[i + 3].to_u32()
+            r += pixels[i].to_u32() * k
+            g += pixels[i + 1].to_u32() * k
+            b += pixels[i + 2].to_u32() * k
+            a += k
+            i += 4
+        }
+    }
+    a += va.reduce_add()
+    if a == 0 { return Rgba.clear() }
+    r += vr.reduce_add()
+    g += vg.reduce_add()
+    b += vb.reduce_add()
+    let count = n.to_u32()
+    Rgba { r: ((r + a / 2) / a).to_u8(), g: ((g + a / 2) / a).to_u8(), b: ((b + a / 2) / a).to_u8(), a: ((a + count / 2) / count).to_u8() }
+}

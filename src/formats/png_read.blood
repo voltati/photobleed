@@ -1,0 +1,155 @@
+namespace photobleed.formats
+
+// Only handles plain, non-interlaced, 8-bit RGB and RGBA with no ancillary
+// chunks. The general decoder still owns palettes, transparency keys,
+// orientation and color metadata. png_header checked dimensions and all CRCs.
+fn simple_png(data: [u8]) -> bool {
+    if data.len() < 57 || data.len() > 134217728 || std.bytes.load_u32_be(data, 8) != 13 ||
+       data[24] != 8 || (data[25] != 2 && data[25] != 6) || data[26] != 0 || data[27] != 0 || data[28] != 0 {
+        return false
+    }
+    let area = std.bytes.load_u32_be(data, 16).to_u64() * std.bytes.load_u32_be(data, 20).to_u64()
+    if area > 33554432 { return false }
+    let at = 33u64
+    while at + 12 <= data.len() && tag(data, at + 4, b"IDAT") {
+        at += 12 + std.bytes.load_u32_be(data, at).to_u64()
+    }
+    at > 33 && at + 12 == data.len() && tag(data, at + 4, b"IEND")
+}
+
+// Paeth chooses the neighbor nearest left + up - corner. The two
+// thresholds below include equality because ties favor an edge over
+// the diagonal. Intermediates fit in [-510, 765].
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let lo = std.num.min(a, b)
+    let hi = std.num.max(a, b)
+    let t = c.to_i32() * 3 - (a.to_i32() + b.to_i32())
+    if t <= lo.to_i32() { hi } else if t >= hi.to_i32() { lo } else { c }
+}
+
+priv fn restore_row(kind: u8, raw: [u8], mut out: [u8], at: u64, stride: u64, channels: u64) fails { Error } {
+    if kind > 4 { fail .Corrupt }
+    let i = 0u64
+    let j = at
+    if kind == 1 || (kind == 4 && at == 0) {
+        let r = 0u8
+        let g = 0u8
+        let b = 0u8
+        let a = 0u8
+        while i < raw.len() {
+            r = r.wrapping_add(raw[i])
+            g = g.wrapping_add(raw[i + 1])
+            b = b.wrapping_add(raw[i + 2])
+            a = if channels == 4 { a.wrapping_add(raw[i + 3]) } else { 255 }
+            out[j] = r
+            out[j + 1] = g
+            out[j + 2] = b
+            out[j + 3] = a
+            j += 4
+            i += channels
+        }
+        return
+    }
+    if kind == 4 {
+        // Keep the previous pixel and its upper neighbor in registers.
+        // RGB and RGBA share three independent prediction chains.
+        let r = 0u8
+        let g = 0u8
+        let b = 0u8
+        let a = 0u8
+        let cr = 0u8
+        let cg = 0u8
+        let cb = 0u8
+        let ca = 0u8
+        while i < raw.len() {
+            let prev = j - stride
+            let nr = out[prev]
+            let ng = out[prev + 1]
+            let nb = out[prev + 2]
+            r = raw[i].wrapping_add(paeth(r, nr, cr))
+            g = raw[i + 1].wrapping_add(paeth(g, ng, cg))
+            b = raw[i + 2].wrapping_add(paeth(b, nb, cb))
+            cr = nr
+            cg = ng
+            cb = nb
+            if channels == 4 {
+                let na = out[prev + 3]
+                a = raw[i + 3].wrapping_add(paeth(a, na, ca))
+                ca = na
+            } else { a = 255 }
+            out[j] = r
+            out[j + 1] = g
+            out[j + 2] = b
+            out[j + 3] = a
+            j += 4
+            i += channels
+        }
+        return
+    }
+    if kind == 0 && channels == 4 {
+        while i + 16 <= stride {
+            std.simd.u8x16.store(std.simd.u8x16.load(raw, i), mut out, j)
+            j += 16
+            i += 16
+        }
+    }
+    if kind == 2 && channels == 4 && at > 0 {
+        while i + 16 <= stride {
+            let a = std.simd.u8x16.load(raw, i)
+            let b = std.simd.u8x16.load(out, j - stride)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_add(a, b), mut out, j)
+            j += 16
+            i += 16
+        }
+    }
+    while i < raw.len() {
+        for k in 0u64..channels {
+            let delta = if kind == 0 { 0u8 } else {
+                let up = if at == 0 { 0u8 } else { out[j - stride + k] }
+                if kind == 2 { up } else {
+                    let left = if j == at { 0u8 } else { out[j - 4 + k] }
+                    ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                }
+            }
+            out[j + k] = raw[i + k].wrapping_add(delta)
+        }
+        if channels == 3 { out[j + 3] = 255 }
+        i += channels
+        j += 4
+    }
+}
+
+priv fn inflate_png(stream: [u8], mut raw: [u8]) needs { Codec } fails { Error } {
+    let d = Codec.decompressor()
+    if d == 0 { fail .Size }
+    defer Codec.free_decompressor(d)
+    // Passing NULL for actual_out_nbytes requires the exact expected length.
+    let used = 0u64
+    if Codec.inflate(d, stream, mut raw, mut used, 0) != 0 || used != stream.len() { fail .Corrupt }
+}
+
+fn read_simple_png(data: [u8]) -> photobleed.engine.Image needs { Codec } fails { Error } {
+    let w = std.bytes.load_u32_be(data, 16).to_u64()
+    let h = std.bytes.load_u32_be(data, 20).to_u64()
+    let channels = if data[25] == 6 { 4u64 } else { 3u64 }
+    let bytes = 1 + w * channels
+    let raw = Vec.filled(bytes * h, 0u8)
+    if std.bytes.load_u32_be(data, 33).to_u64() == data.len() - 57 {
+        inflate_png(data[41..data.len() - 16], mut raw.view_of_mut())?
+    } else {
+        let stream = Vec.with_capacity<u8>(data.len() - 57)
+        let at = 33u64
+        while at < data.len() - 12 {
+            let n = std.bytes.load_u32_be(data, at).to_u64()
+            stream.push_bytes(data[at + 8..at + 8 + n])
+            at += n + 12
+        }
+        inflate_png(stream, mut raw.view_of_mut())?
+    }
+    let dst = photobleed.engine.Image.new(w.to_i32(), h.to_i32())
+    for y in 0u64..h {
+        let i = bytes * y
+        restore_row(raw[i], raw[i + 1..i + bytes], mut dst.pixels.view_of_mut(), y * w * 4, w * 4, channels)?
+    }
+    dst
+}

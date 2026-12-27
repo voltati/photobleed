@@ -1,0 +1,121 @@
+namespace photobleed
+
+// GTK owns every widget. The event queue contains owned copies of GDK events.
+// No borrowed Blood value or pointer to the editor escapes to the GTK main loop.
+pub extern service Gtk {
+    fn settings() -> u64 = "gtk_settings_get_default"
+    fn prefer_dark(w: u64, property: std.ffi.CStr, value: i32, end: u64) = "g_object_set"
+    fn display() -> u64 = "gdk_display_get_default"
+    fn cursor(display: u64, name: std.ffi.CStr) -> u64 = "gdk_cursor_new_from_name"
+    fn pointer(window: u64, cursor: u64) = "gdk_window_set_cursor"
+    fn native(w: u64) -> u64 = "gtk_widget_get_window"
+    fn init(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn window(kind: i32) -> u64 = "gtk_window_new"
+    fn title(w: u64, @ptr s: [u8]) = "gtk_window_set_title"
+    fn size(w: u64, x: i32, y: i32) = "gtk_window_set_default_size"
+    fn minimum(w: u64, x: i32, y: i32) = "gtk_widget_set_size_request"
+    fn area() -> u64 = "gtk_drawing_area_new"
+    fn add(w: u64, child: u64) = "gtk_container_add"
+    fn show(w: u64) = "gtk_widget_show_all"
+    fn destroy(w: u64) = "gtk_widget_destroy"
+    fn width(w: u64) -> i32 = "gtk_widget_get_allocated_width"
+    fn height(w: u64) -> i32 = "gtk_widget_get_allocated_height"
+    fn listen(w: u64, events: i32) = "gtk_widget_add_events"
+    fn draw(w: u64) = "gtk_widget_queue_draw"
+    fn step(block: i32) -> i32 = "gtk_main_iteration_do"
+    fn connect(w: u64, name: std.ffi.CStr, handler: u64, data: u64, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    fn set(w: u64, k: std.ffi.CStr, v: u64) = "g_object_set_data"
+    fn get(w: u64, k: std.ffi.CStr) -> u64 = "g_object_get_data"
+    fn unref(p: u64) = "g_object_unref"
+    fn queue() -> u64 = "g_queue_new"
+    fn push(q: u64, e: u64) = "g_queue_push_tail"
+    fn pop(q: u64) -> u64 = "g_queue_pop_head"
+    fn free_queue(q: u64) = "g_queue_free"
+    fn copy(e: u64) -> u64 = "gdk_event_copy"
+    fn free_event(e: u64) = "gdk_event_free"
+    fn kind(e: u64) -> i32 = "gdk_event_get_event_type"
+    fn coords(e: u64, mut x: f64, mut y: f64) -> i32 = "gdk_event_get_coords"
+    fn state(e: u64, mut state: u32) -> i32 = "gdk_event_get_state"
+    fn button(e: u64, mut b: u32) -> i32 = "gdk_event_get_button"
+    fn key(e: u64, mut key: u32) -> i32 = "gdk_event_get_keyval"
+    fn lower(key: u32) -> u32 = "gdk_keyval_to_lower"
+    fn direction(e: u64, mut d: i32) -> i32 = "gdk_event_get_scroll_direction"
+    fn scroll(e: u64, mut x: f64, mut y: f64) -> i32 = "gdk_event_get_scroll_deltas"
+    @c_symbol("photobleed_input")
+    fn input_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("photobleed_draw")
+    fn draw_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+pub extern service Cairo {
+    fn image(format: i32, width: i32, height: i32) -> u64 = "cairo_image_surface_create"
+    fn destroy_image(s: u64) = "cairo_surface_destroy"
+    fn create(s: u64) -> u64 = "cairo_create"
+    fn destroy(cr: u64) = "cairo_destroy"
+    fn source(cr: u64, s: u64, x: f64, y: f64) = "cairo_set_source_surface"
+    fn color(cr: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn paint(cr: u64) = "cairo_paint"
+}
+
+@c_fn("photobleed_input")
+pub fn input(_widget: u64, event: u64, queue: u64) -> i32 {
+    provide { Gtk } {
+        Gtk.push(queue, Gtk.copy(event))
+    }
+    1
+}
+
+@c_fn("photobleed_draw")
+pub fn redraw(widget: u64, cr: u64, _data: u64) -> i32 {
+    provide { Gtk, Cairo } {
+        let s = Gtk.get(widget, c"frame")
+        if s != 0 {
+            Cairo.source(cr, s, 0.0, 0.0)
+            Cairo.paint(cr)
+        }
+    }
+    1
+}
+
+@derive(Copy)
+struct Window { parent: u64, area: u64, queue: u64 }
+
+fn open_window() -> Window needs { Gtk } {
+    let parent = Gtk.window(0)
+    let area = Gtk.area()
+    let queue = Gtk.queue()
+    Gtk.title(parent, "Photobleed\0")
+    Gtk.size(parent, 1190, 780)
+    Gtk.minimum(parent, 780, 560)
+    Gtk.add(parent, area)
+    Gtk.listen(area, 4 | 256 | 512 | 1024 | 2097152 | 8388608)
+    for signal in [c"motion-notify-event", c"button-press-event", c"button-release-event", c"scroll-event"] {
+        let _ = Gtk.connect(area, signal, Gtk.input_fn().raw(), queue, 0, 0)
+    }
+    for signal in [c"key-press-event", c"key-release-event", c"delete-event", c"focus-out-event"] {
+        let _ = Gtk.connect(parent, signal, Gtk.input_fn().raw(), queue, 0, 0)
+    }
+    let _ = Gtk.connect(area, c"draw", Gtk.draw_fn().raw(), 0, 0, 0)
+    Gtk.show(parent)
+    Window { parent, area, queue }
+}
+
+fn close_window(w: Window) needs { Gtk, Cairo } {
+    let s = Gtk.get(w.area, c"frame")
+    if s != 0 { Cairo.destroy_image(s) }
+    Gtk.destroy(w.parent)
+    loop {
+        let e = Gtk.pop(w.queue)
+        if e == 0 { break }
+        Gtk.free_event(e)
+    }
+    Gtk.free_queue(w.queue)
+}
+
+pub bundle Desktop = { Graphics, Dialog, formats.IO, std.sys.Stdio }
+
+fn fresh(width: i32, height: i32) -> engine.Document fails { engine.EditError } {
+    let d = engine.Document.new_canvas(width,height,engine.Rgba.white())?
+    let _ = d.add_image("Layer 1",move engine.Image.new(width,height),0,0)
+    d
+}

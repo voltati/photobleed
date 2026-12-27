@@ -1,0 +1,155 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft command parameters use dialog units. The engine stores fractions.
+namespace photobleed.cli
+
+priv fn levels(p: std.json.Value) -> photobleed.engine.LevelsChannel fails { Problem } {
+    if !p.is_object() { fail .Invalid("Expected levels settings.") }
+    let b = number(p, "inBlack", 0.0, 0.0, 253.0)?
+    let w = number(p, "inWhite", 255.0, 2.0, 255.0)?
+    if w <= b { fail .Invalid("inWhite must exceed inBlack.") }
+    photobleed.engine.LevelsChannel {
+        in_black: b / 255.0, in_white: w / 255.0, gamma: number(p, "gamma", 1.0, 0.01, 9.99)?,
+        out_black: number(p, "outBlack", 0.0, 0.0, 255.0)? / 255.0,
+        out_white: number(p, "outWhite", 255.0, 0.0, 255.0)? / 255.0
+    }
+}
+
+priv fn channel(p: std.json.Value, key: str) -> photobleed.engine.LevelsChannel fails { Problem } {
+    let v = p.get_view(key) ?? return photobleed.engine.LevelsChannel.identity()
+    levels(v)?
+}
+
+priv fn curve(p: std.json.Value, key: str) -> Vec<photobleed.engine.CurvePoint> fails { Problem } {
+    let points = p.get_view(key) ?? return []
+    if !points.is_array() || points.len() < 2 || points.len() > 256 { fail .Invalid("Expected 2 to 256 curve points.") }
+    let out = Vec.new<photobleed.engine.CurvePoint>()
+    let prev = -1.0f32
+    for i in 0..points.len() {
+        let v = points.at_view(i) ?? fail .Invalid("Expected curve point.")
+        let x = component(v, 0, 0.0, 255.0)?
+        let y = component(v, 1, 0.0, 255.0)?
+        if x <= prev { fail .Invalid("Curve inputs must increase.") }
+        prev = x
+        out.push(photobleed.engine.CurvePoint { input: x / 255.0, output: y / 255.0 })
+    }
+    out
+}
+
+priv fn tone(p: std.json.Value, key: str) -> photobleed.engine.Rgb fails { Problem } {
+    let v = p.get_view(key) ?? return photobleed.engine.Rgb { r: 0.0, g: 0.0, b: 0.0 }
+    photobleed.engine.Rgb { r: component(v, 0, -100.0, 100.0)?, g: component(v, 1, -100.0, 100.0)?, b: component(v, 2, -100.0, 100.0)? }
+}
+
+priv fn rgb(c: photobleed.engine.Rgba) -> photobleed.engine.Rgb {
+    photobleed.engine.Rgb { r: c.r.to_f32() / 255.0, g: c.g.to_f32() / 255.0, b: c.b.to_f32() / 255.0 }
+}
+
+priv fn mix(p: std.json.Value, key: str, r: f32, g: f32, b: f32) -> photobleed.engine.MixRow fails { Problem } {
+    let v = p.get_view(key) ?? return photobleed.engine.MixRow { red: r, green: g, blue: b, constant: 0.0 }
+    photobleed.engine.MixRow { red: component(v, 0, -200.0, 200.0)? / 100.0, green: component(v, 1, -200.0, 200.0)? / 100.0,
+        blue: component(v, 2, -200.0, 200.0)? / 100.0, constant: component(v, 3, -200.0, 200.0)? / 100.0 }
+}
+
+priv fn selective(p: std.json.Value) -> photobleed.engine.Adjust fails { Problem } {
+    let method = string(p, "method", if boolean(p, "relative", true)? { "relative" } else { "absolute" })?
+    let key = string(p, "colors", "reds")?
+    if method != "relative" && method != "absolute" { fail .Invalid("Invalid selective color method.") }
+    let values = Vec.new<photobleed.engine.InkShift>()
+    let found = false
+    for k in ["reds", "yellows", "greens", "cyans", "blues", "magentas", "whites", "neutrals", "blacks"] {
+        if key == k { found = true }
+        if p.get_view(k) is .Some(v) {
+            values.push(photobleed.engine.InkShift { cyan: component(v, 0, -100.0, 100.0)?, magenta: component(v, 1, -100.0, 100.0)?,
+                yellow: component(v, 2, -100.0, 100.0)?, black: component(v, 3, -100.0, 100.0)? })
+        } else if key == k {
+            values.push(photobleed.engine.InkShift { cyan: number(p, "cyan", 0.0, -100.0, 100.0)?, magenta: number(p, "magenta", 0.0, -100.0, 100.0)?,
+                yellow: number(p, "yellow", 0.0, -100.0, 100.0)?, black: number(p, "black", 0.0, -100.0, 100.0)? })
+        } else {
+            values.push(photobleed.engine.InkShift { cyan: 0.0, magenta: 0.0, yellow: 0.0, black: 0.0 })
+        }
+    }
+    if !found { fail .Invalid("Unknown color range.") }
+    .SelectiveColor { relative: method == "relative", adjustments: move values }
+}
+
+fn adjustment(id: str, p: std.json.Value) -> photobleed.engine.Adjust fails { Problem } {
+    match id {
+        "invert" => .Invert
+        "desaturate" => .Grayscale
+        "brightnessContrast" => .BrightnessContrast { brightness: number(p, "brightness", 0.0, -150.0, 150.0)?,
+            contrast: number(p, "contrast", 0.0, -100.0, 100.0)?, legacy: boolean(p, "legacy", false)? }
+        "exposure" => .Exposure { exposure: number(p, "exposure", 0.0, -20.0, 20.0)?,
+            offset: number(p, "offset", 0.0, -0.5, 0.5)?, gamma: number(p, "gamma", 1.0, 0.01, 9.99)? }
+        "vibrance" => .Vibrance { vibrance: number(p, "vibrance", 0.0, -100.0, 100.0)?, saturation: number(p, "saturation", 0.0, -100.0, 100.0)? }
+        "hueSaturation" => {
+            let colorize = boolean(p, "colorize", false)?
+            .HueSaturation { hue: number(p, "hue", 0.0, if colorize { 0.0 } else { -180.0 }, if colorize { 360.0 } else { 180.0 })?,
+                saturation: number(p, "saturation", 0.0, -100.0, 100.0)?, lightness: number(p, "lightness", 0.0, -100.0, 100.0)?, colorize, ranges: [] }
+        }
+        "posterize" => .Posterize { levels: integer(p, "levels", 4, 2, 255)?.to_u32() }
+        "threshold" => .Threshold { level: number(p, "level", 128.0, 1.0, 255.0)? / 255.0 }
+        "levels" => .Levels { master: levels(p)?, red: channel(p, "red")?, green: channel(p, "green")?, blue: channel(p, "blue")? }
+        "curves" => .Curves { master: move curve(p, "points")?, red: move curve(p, "red")?, green: move curve(p, "green")?,
+            blue: move curve(p, "blue")?, pencil: boolean(p, "pencil", false)? }
+        "colorBalance" => .ColorBalance { shadows: tone(p, "shadows")?, midtones: tone(p, "midtones")?, highlights: tone(p, "highlights")?,
+            preserve_luminosity: boolean(p, "preserveLuminosity", true)? }
+        "photoFilter" => .PhotoFilter { color: rgb(color(p, "color", "#ec8a00")?), density: number(p, "density", 25.0, 0.0, 100.0)? / 100.0,
+            preserve_luminosity: boolean(p, "preserveLuminosity", true)? }
+        "blackWhite" => {
+            let weights: Vec<f32> = [number(p, "reds", 40.0, -200.0, 300.0)?, number(p, "yellows", 60.0, -200.0, 300.0)?,
+                number(p, "greens", 40.0, -200.0, 300.0)?, number(p, "cyans", 60.0, -200.0, 300.0)?,
+                number(p, "blues", 20.0, -200.0, 300.0)?, number(p, "magentas", 80.0, -200.0, 300.0)?]
+            let tint: Option<photobleed.engine.Rgb> = if boolean(p, "tint", false)? { .Some(rgb(color(p, "tintColor", "#e1c695")?)) } else { .None }
+            .BlackWhite { weights: move weights, tint }
+        }
+        "channelMixer" => {
+            let mono = boolean(p, "monochrome", false)?
+            let matrix: Vec<photobleed.engine.MixRow> = [if mono { mix(p, "gray", 0.4, 0.4, 0.2)? } else { mix(p, "red", 1.0, 0.0, 0.0)? },
+                mix(p, "green", 0.0, 1.0, 0.0)?, mix(p, "blue", 0.0, 0.0, 1.0)?]
+            .ChannelMixer { matrix: move matrix, monochrome: mono }
+        }
+        "gradientMap" => {
+            let entries = p.get("stops") ?? object("{\"v\":[[0,\"#000000\"],[1,\"#ffffff\"]]}")?.get("v") ?? fail .Invalid("Missing stops.")
+            if !entries.is_array() || entries.len() == 0 || entries.len() > 64 { fail .Invalid("Expected 1 to 64 stops.") }
+            let stops = Vec.new<photobleed.engine.GradientStop>()
+            let prev = -1.0f32
+            for i in 0..entries.len() {
+                let v = entries.at_view(i) ?? fail .Invalid("Invalid gradient stop.")
+                let position = component(v, 0, 0.0, 1.0)?
+                if position < prev { fail .Invalid("Gradient stops must be sorted.") }
+                prev = position
+                let s = v.at_view(1) ?? fail .Invalid("Missing stop color.")
+                stops.push(photobleed.engine.GradientStop { position, color: rgb(rgba(s.as_str() ?? fail .Invalid("Expected stop color."))?) })
+            }
+            .GradientMap { stops: move stops, reverse: boolean(p, "reverse", false)?, dither: boolean(p, "dither", false)? }
+        }
+        "selectiveColor" => selective(p)?
+        _ => fail .Invalid("Unknown adjustment $id.")
+    }
+}
+
+fn filter(id: str, p: std.json.Value) -> photobleed.engine.Filter fails { Problem } {
+    match id {
+        "filter.blur.gaussianBlur" => .GaussianBlur { radius: number(p, "radius", 1.0, 0.1, 1000.0)? }
+        "filter.blur.boxBlur" => .BoxBlur { radius: integer(p, "radius", 1, 1, 2000)? }
+        "filter.sharpen.smartSharpen" => .SmartSharpen { amount: number(p, "amount", 100.0, 1.0, 500.0)?,
+            radius: number(p, "radius", 1.0, 0.1, 64.0)?, reduce_noise: number(p, "reduceNoise", 10.0, 0.0, 100.0)? }
+        "filter.sharpen.sharpen" => .Sharpen
+        "filter.sharpen.unsharpMask" => .UnsharpMask { amount: number(p, "amount", 50.0, 1.0, 500.0)?,
+            radius: number(p, "radius", 1.0, 0.1, 1000.0)?, threshold: integer(p, "threshold", 0, 0, 255)? }
+        "filter.other.highPass" => .HighPass { radius: number(p, "radius", 10.0, 0.1, 1000.0)? }
+        "filter.noise.median" => .Median { radius: integer(p, "radius", 1, 1, 500)? }
+        "filter.noise.addNoise" => {
+            let style = string(p, "distribution", "uniform")?
+            if style != "gaussian" && style != "uniform" { fail .Invalid("Invalid noise distribution.") }
+            .AddNoise { amount: number(p, "amount", 12.5, 0.1, 400.0)?, gaussian: style == "gaussian",
+                monochrome: boolean(p, "monochromatic", false)?, seed: integer(p, "seed", 0, 0, 2147483647)?.to_u32() }
+        }
+        "filter.pixelate.mosaic" => .Mosaic { cell: integer(p, "cellSize", 10, 2, 200)? }
+        "filter.stylize.findEdges" => .FindEdges
+        "filter.stylize.emboss" => .Emboss { angle: number(p, "angle", 135.0, -180.0, 180.0)?,
+            height: number(p, "height", 3.0, 1.0, 100.0)?, amount: number(p, "amount", 100.0, 1.0, 500.0)? }
+        _ => fail .Invalid("Unknown filter $id.")
+    }
+}

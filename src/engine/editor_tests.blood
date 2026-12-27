@@ -1,0 +1,610 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Editor behaviour: history, layers, masks, selections and the clipboard.
+namespace photobleed.engine
+
+priv fn red() -> Rgba { Rgba { r: 255, g: 0, b: 0, a: 255 } }
+priv fn blue() -> Rgba { Rgba { r: 0, g: 0, b: 255, a: 255 } }
+
+priv fn white_editor(w: i32, h: i32) -> Editor fails { EditError } { Editor.new(move Document.with_background(w, h, Rgba.white())?) }
+
+@overflow(wrap)
+priv fn mix_hash(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+priv fn hash_bytes(h: u64, v: Vec<u8>) -> u64 {
+    let x = mix_hash(h, v.len())
+    for b in v { x = mix_hash(x, b.to_u64()) }
+    x
+}
+
+/// Digest of everything undo has to restore.
+priv fn digest(d: Document) -> u64 {
+    let h: u64 = 14695981039346656037
+    h = mix_hash(mix_hash(h, d.width.to_u64()), d.height.to_u64())
+    h = mix_hash(h, (d.dpi * 100.0).to_u64())
+    for l in d.layers {
+        h = mix_hash(mix_hash(mix_hash(h, l.id), l.parent), (l.x + 100000).to_u64())
+        h = mix_hash(mix_hash(h, (l.y + 100000).to_u64()), (l.opacity * 1000.0).to_u64())
+        h = hash_bytes(h, l.image.pixels)
+        for b in std.bytes.of_str(l.name) { h = mix_hash(h, b.to_u64()) }
+        for on in [l.visible, l.locked, l.clipped, l.mask_enabled] { h = mix_hash(h, if on { 1 } else { 2 }) }
+        for b in std.bytes.of_str(l.blend.slug()) { h = mix_hash(h, b.to_u64()) }
+        if l.mask is .Some(m) {
+            h = mix_hash(hash_bytes(h, m.data), m.outside.to_u64())
+            if m.beyond is .Some(p) {
+                for v in [p.rect.x, p.rect.y, p.rect.w, p.rect.h] { h = mix_hash(h, (v + 200000000).to_u64()) }
+                h = hash_bytes(h, p.data)
+            }
+        }
+        h = mix_hash(h, (l.fill * 1000.0).to_u64())
+        for b in std.bytes.of_str(std.json.encode(l.kind)) { h = mix_hash(h, b.to_u64()) }
+    }
+    if d.selection is .Some(m) { h = hash_bytes(h, m.data) }
+    h
+}
+
+test "one step a change, none without a change" {
+    let ed = white_editor(8, 8)?
+    let id = ed.doc.active
+    ed.set_opacity(id, 1.0)?
+    assert !ed.can_undo()
+    ed.set_opacity(id, 0.5)?
+    ed.rename_layer(id, "Sky")?
+    assert ed.history_labels() == ["Opacity Change", "Rename Layer"]
+    ed.undo()?
+    assert ed.doc.layers[0].name == "Background"
+    assert ed.history_position() == 1
+    assert ed.history_labels().len() == 2
+    ed.set_visible(id, false)?
+    assert !ed.can_redo()
+}
+
+test "undoing with nothing to undo fails" {
+    let ed = white_editor(4, 4)?
+    let failed = try { ed.undo()?; false } catch { e => e == EditError.NothingToUndo }
+    assert failed
+}
+
+test "fill respects the selection and undo restores the pixels" {
+    let ed = white_editor(200, 100)?
+    ed.select_rect(Rect.new(10, 10, 20, 20), SelectOp.Replace)?
+    ed.fill(red(), 1.0, BlendMode.Normal)?
+    let im = ed.doc.composite()
+    assert im.get(10, 10) == red()
+    assert im.get(29, 29) == red()
+    assert im.get(30, 29) == Rgba.white()
+    ed.undo()?
+    assert ed.doc.composite().get(10, 10) == Rgba.white()
+    ed.redo()?
+    assert ed.doc.composite().get(10, 10) == red()
+}
+
+test "a stroke is one step, shows while it is painted and can be cancelled" {
+    let ed = white_editor(100, 60)?
+    let start = digest(ed.doc)
+    let b = Brush { size: 10.0, color: red(), ..Brush.default() }
+    ed.begin_stroke(b, 20.0, 30.0, 1.0)?
+    ed.stroke_to(70.0, 30.0, 1.0)
+    assert ed.doc.composite().get(45, 30) == red()
+    ed.cancel_stroke()
+    assert digest(ed.doc) == start
+    assert !ed.can_undo()
+    ed.stroke(b, [StrokePoint { x: 20.0, y: 30.0, pressure: 1.0 }, StrokePoint { x: 70.0, y: 30.0, pressure: 1.0 }])?
+    assert ed.history_labels() == ["Brush Stroke"]
+    let im = ed.doc.composite()
+    assert im.get(45, 30) == red()
+    assert im.get(45, 45) == Rgba.white()
+    ed.undo()?
+    assert digest(ed.doc) == start
+}
+
+test "a stroke at half opacity does not build up past it" {
+    let ed = white_editor(60, 20)?
+    let b = Brush { size: 12.0, opacity: 0.5, color: Rgba.black(), ..Brush.default() }
+    ed.stroke(b, [StrokePoint { x: 5.0, y: 10.0, pressure: 1.0 }, StrokePoint { x: 55.0, y: 10.0, pressure: 1.0 }, StrokePoint { x: 5.0, y: 10.0, pressure: 1.0 }])?
+    assert ed.doc.composite().get(30, 10).r == 128
+}
+
+test "the eraser clears alpha and painting an empty layer grows it" {
+    let ed = white_editor(40, 40)?
+    let id = ed.add_layer("Paint")?
+    let start = digest(ed.doc)
+    ed.stroke(Brush { size: 8.0, color: blue(), ..Brush.default() }, [StrokePoint { x: 20.0, y: 20.0, pressure: 1.0 }])?
+    let i = ed.doc.index_of(id) ?? 0
+    assert ed.doc.layers[i].image.get(20, 20) == blue()
+    ed.stroke(Brush { size: 20.0, erase: true, ..Brush.default() }, [StrokePoint { x: 20.0, y: 20.0, pressure: 1.0 }])?
+    assert ed.doc.layers[i].image.get(20, 20).a == 0
+    ed.undo()?
+    ed.undo()?
+    assert digest(ed.doc) == start
+}
+
+test "painting a mask hides and shows the layer" {
+    let ed = white_editor(40, 40)?
+    let id = ed.add_image_layer("Red", move Image.filled(40, 40, red()), 0, 0)?
+    ed.add_mask(id)?
+    let b = Brush { size: 10.0, color: Rgba.black(), target_mask: true, ..Brush.default() }
+    ed.stroke(b, [StrokePoint { x: 20.0, y: 20.0, pressure: 1.0 }])?
+    assert ed.doc.composite().get(20, 20) == Rgba.white()
+    assert ed.doc.composite().get(2, 2) == red()
+    ed.undo()?
+    assert ed.doc.composite().get(20, 20) == red()
+    ed.redo()?
+    ed.apply_mask(id)?
+    assert ed.doc.composite().get(20, 20) == Rgba.white()
+    assert ed.doc.layers[1].mask is .None
+}
+
+test "a locked layer refuses paint" {
+    let ed = white_editor(4, 4)?
+    ed.set_locked(ed.doc.active, true)?
+    let refused = try { ed.fill(red(), 1.0, BlendMode.Normal)?; false } catch { e => e == EditError.Locked }
+    assert refused
+}
+
+test "groups delete, duplicate and move as one" {
+    let ed = white_editor(20, 20)?
+    let a = ed.add_image_layer("A", move Image.filled(4, 4, red()), 0, 0)?
+    let g = ed.add_group("G")?
+    ed.set_parent(a, g)?
+    assert [l.name.clone() for l in ed.doc.layers] == ["Background", "A", "G"]
+    let copy = ed.duplicate_layer(g)?
+    assert [l.name.clone() for l in ed.doc.layers] == ["Background", "A", "G", "A", "G copy"]
+    assert ed.doc.layers[3].parent == copy
+    ed.move_layer(copy, 10, 0)?
+    assert ed.doc.composite().get(11, 1) == red()
+    assert ed.doc.composite().get(1, 1) == red()
+    ed.delete_layer(g)?
+    assert ed.doc.layers.len() == 3
+    assert ed.doc.composite().get(1, 1) == Rgba.white()
+    ed.reorder_layer(copy, 1)?
+    assert [l.name.clone() for l in ed.doc.layers] == ["A", "G copy", "Background"]
+    let looped = try { ed.set_parent(copy, copy)?; false } catch { e => e == EditError.BadArgument }
+    assert looped
+}
+
+test "merging down keeps the picture" {
+    let ed = white_editor(16, 16)?
+    let id = ed.add_image_layer("Half", move Image.filled(8, 8, red()), 4, 4)?
+    ed.set_opacity(id, 0.5)?
+    ed.set_blend(id, BlendMode.Multiply)?
+    let before = ed.doc.composite()
+    ed.merge_down(id)?
+    assert ed.doc.layers.len() == 1
+    assert ed.doc.composite().pixels == before.pixels
+    ed.undo()?
+    assert ed.doc.layers.len() == 2
+    ed.merge_visible()?
+    assert ed.doc.layers.len() == 1
+    assert ed.doc.composite().pixels == before.pixels
+    ed.undo()?
+    ed.flatten()?
+    assert ed.doc.layers[0].name == "Background"
+    assert ed.doc.composite().pixels == before.pixels
+}
+
+test "copy, cut and paste" {
+    let ed = Editor.new(move Document.from_image("p", move Image.filled(10, 10, red()))?)
+    ed.select_rect(Rect.new(2, 3, 4, 5), SelectOp.Replace)?
+    let c = ed.cut_selection()?
+    assert c.x == 2 && c.y == 3 && c.image.width == 4 && c.image.height == 5
+    assert ed.doc.composite().get(3, 4).a == 0
+    let id = ed.paste("Pasted", move c)?
+    assert ed.doc.active == id
+    assert ed.doc.composite().get(3, 4) == red()
+}
+
+test "moving selected pixels leaves a hole and carries the selection" {
+    let ed = Editor.new(move Document.from_image("p", move Image.filled(10, 10, red()))?)
+    let start = digest(ed.doc)
+    ed.select_rect(Rect.new(0, 0, 3, 3), SelectOp.Replace)?
+    ed.fill(blue(), 1.0, BlendMode.Normal)?
+    ed.move_selection_pixels(5, 5)?
+    let im = ed.doc.composite()
+    assert im.get(1, 1).a == 0
+    assert im.get(6, 6) == blue()
+    if ed.doc.selection is .Some(m) { assert m.bounds() == Rect.new(5, 5, 3, 3) } else { assert false }
+    ed.go_to_history(0)?
+    assert digest(ed.doc) == start
+}
+
+test "selection operations" {
+    let ed = white_editor(40, 40)?
+    ed.select_rect(Rect.new(10, 10, 10, 10), SelectOp.Replace)?
+    ed.select_rect(Rect.new(15, 10, 10, 10), SelectOp.Add)?
+    ed.select_rect(Rect.new(10, 10, 2, 10), SelectOp.Subtract)?
+    if ed.doc.selection is .Some(m) { assert m.bounds() == Rect.new(12, 10, 13, 10) } else { assert false }
+    ed.select_inverse()?
+    if ed.doc.selection is .Some(m) { assert m.get(12, 10) == 0 && m.get(11, 10) == 255 } else { assert false }
+    ed.select_rect(Rect.new(0, 0, 1, 1), SelectOp.Replace)?
+    ed.select_rect(Rect.new(5, 5, 1, 1), SelectOp.Intersect)?
+    assert ed.doc.selection is .None
+}
+
+test "growing cuts corners at 45 degrees and shrinking undoes a square's sides" {
+    let ed = white_editor(40, 40)?
+    ed.select_rect(Rect.new(15, 15, 10, 10), SelectOp.Replace)?
+    ed.grow_selection(4)?
+    if ed.doc.selection is .Some(m) {
+        assert m.bounds() == Rect.new(11, 11, 18, 18)
+        // |dx| + |dy| <= 4 + 2 from the corner at (15, 15).
+        assert m.get(13, 11) == 255
+        assert m.get(12, 11) == 0
+    }
+    ed.shrink_selection(4)?
+    if ed.doc.selection is .Some(m) { assert m.bounds() == Rect.new(15, 15, 10, 10) }
+    ed.select_all()?
+    ed.shrink_selection(3)?
+    if ed.doc.selection is .Some(m) { assert m.get(0, 0) == 255 }
+}
+
+test "feathering is symmetric and half strength at the edge" {
+    let ed = white_editor(60, 60)?
+    ed.select_rect(Rect.new(20, 20, 20, 20), SelectOp.Replace)?
+    ed.feather_selection(2.0)?
+    if ed.doc.selection is .Some(m) {
+        let a = m.get(19, 30).to_i32()
+        let b = m.get(20, 30).to_i32()
+        assert (a + b - 255).abs() <= 1
+        assert m.get(30, 30) == 255
+        assert m.get(40, 30).to_i32() == a
+    } else { assert false }
+}
+
+test "ellipse and polygon selections" {
+    let ed = white_editor(40, 40)?
+    ed.select_ellipse(Rect.new(10, 10, 20, 20), SelectOp.Replace)?
+    if ed.doc.selection is .Some(m) {
+        assert m.get(20, 20) == 255
+        assert m.get(10, 10) == 0
+        let sum: u64 = 0
+        for v in m.data { sum = sum + v.to_u64() }
+        let area = sum.to_f64() / 255.0
+        assert area > 312.0 && area < 316.5
+    }
+    ed.select_polygon([Point { x: 0.0, y: 0.0 }, Point { x: 10.0, y: 0.0 }, Point { x: 0.0, y: 10.0 }], SelectOp.Replace)?
+    if ed.doc.selection is .Some(m) {
+        assert m.get(1, 1) == 255
+        assert m.get(5, 4) == 128
+        assert m.get(9, 9) == 0
+    }
+}
+
+test "the wand and the bucket stop at other colours" {
+    let ed = white_editor(30, 10)?
+    ed.select_rect(Rect.new(10, 0, 5, 10), SelectOp.Replace)?
+    ed.fill(Rgba.black(), 1.0, BlendMode.Normal)?
+    ed.deselect()?
+    ed.bucket(2, 2, red(), 32, true)?
+    let im = ed.doc.composite()
+    assert im.get(0, 9) == red()
+    assert im.get(12, 5) == Rgba.black()
+    assert im.get(20, 5) == Rgba.white()
+    ed.undo()?
+    ed.select_wand(2, 2, 32, false, SelectOp.Replace)?
+    if ed.doc.selection is .Some(m) { assert m.get(20, 5) == 255 && m.get(12, 5) == 0 } else { assert false }
+}
+
+test "gradients run between their ends" {
+    let ed = white_editor(11, 3)?
+    let g = Gradient { kind: GradientKind.Linear, x0: 0.0, y0: 1.0, x1: 10.0, y1: 1.0, from: Rgba.black(), to: Rgba.white(), opacity: 1.0, mode: BlendMode.Normal }
+    ed.gradient(g)?
+    let im = ed.doc.composite()
+    assert im.get(0, 0).r == 0
+    assert im.get(5, 2).r == 128
+    assert im.get(10, 1).r == 255
+}
+
+@overflow(wrap)
+priv fn next_random(s: u32) -> u32 {
+    let x = s ^ (s << 13)
+    x = x ^ (x >> 17)
+    x ^ (x << 5)
+}
+
+/// Each kind of adjustment, with settings that change pixels.
+priv fn some_adjust(k: u32) -> Adjust {
+    let id = LevelsChannel.identity()
+    let c = Rgb { r: 20.0, g: -30.0, b: 10.0 }
+    let bend: Vec<CurvePoint> = [CurvePoint { input: 0.0, output: 0.1 }, CurvePoint { input: 0.5, output: 0.7 }, CurvePoint { input: 1.0, output: 0.9 }]
+    let shift = InkShift { cyan: 10.0, magenta: -20.0, yellow: 5.0, black: 3.0 }
+    match k % 17 {
+        0 => Adjust.BrightnessContrast { brightness: 40.0, contrast: -20.0, legacy: k % 2 == 0 },
+        1 => Adjust.Levels { master: LevelsChannel { gamma: 1.5, ..id }, red: id, green: id, blue: id },
+        2 => Adjust.Curves { master: move bend, red: [], green: [], blue: [], pencil: false },
+        3 => Adjust.Exposure { exposure: 0.5, offset: 0.0, gamma: 1.1 },
+        4 => Adjust.Vibrance { vibrance: 40.0, saturation: 10.0 },
+        5 => Adjust.HueSaturation { hue: 50.0, saturation: 20.0, lightness: -5.0, colorize: false, ranges: [] },
+        6 => Adjust.ColorBalance { shadows: c, midtones: c, highlights: c, preserve_luminosity: true },
+        7 => Adjust.BlackWhite { weights: [40.0, 60.0, 40.0, 60.0, 20.0, 80.0], tint: .None },
+        8 => Adjust.PhotoFilter { color: Rgb { r: 0.9, g: 0.5, b: 0.0 }, density: 0.4, preserve_luminosity: true },
+        9 => Adjust.ChannelMixer { matrix: [MixRow { red: 0.0, green: 1.0, blue: 0.0, constant: 0.0 }, MixRow { red: 1.0, green: 0.0, blue: 0.0, constant: 0.0 }, MixRow { red: 0.0, green: 0.0, blue: 1.0, constant: 0.1 }], monochrome: false },
+        10 => Adjust.ColorLookup { name: "none", lut: [], size: 0, tetrahedral: true, dither: false },
+        11 => Adjust.Invert,
+        12 => Adjust.Grayscale,
+        13 => Adjust.Posterize { levels: 4 },
+        14 => Adjust.Threshold { level: 0.5 },
+        15 => Adjust.GradientMap { stops: [GradientStop { position: 0.0, color: Rgb { r: 0.2, g: 0.0, b: 0.5 } }, GradientStop { position: 1.0, color: Rgb { r: 1.0, g: 0.9, b: 0.3 } }], reverse: false, dither: true },
+        _ => Adjust.SelectiveColor { relative: true, adjustments: [shift for _ in 0i32..9] },
+    }
+}
+
+priv fn some_filter(k: u32) -> Filter {
+    match k % 11 {
+        0 => Filter.GaussianBlur { radius: 1.5 },
+        1 => Filter.BoxBlur { radius: 3 },
+        2 => Filter.UnsharpMask { amount: 120.0, radius: 1.3, threshold: 2 },
+        3 => Filter.Sharpen,
+        4 => Filter.SmartSharpen { amount: 90.0, radius: 0.8, reduce_noise: 15.0 },
+        5 => Filter.HighPass { radius: 4.0 },
+        6 => Filter.AddNoise { amount: 8.0, gaussian: true, monochrome: false, seed: k },
+        7 => Filter.Median { radius: 2 },
+        8 => Filter.Mosaic { cell: 6 },
+        9 => Filter.FindEdges,
+        _ => Filter.Emboss { angle: 120.0, height: 2.0, amount: 80.0 },
+    }
+}
+
+test "every adjustment and filter undoes and redoes exactly, on pixels and as a layer" {
+    let ed = white_editor(60, 40)?
+    ed.gradient(Gradient { kind: GradientKind.Linear, x0: 0.0, y0: 0.0, x1: 59.0, y1: 39.0, from: red(), to: blue(), opacity: 1.0, mode: BlendMode.Normal })?
+    // A hard edge, or a filter with a threshold rightly changes nothing.
+    ed.select_rect(Rect.new(13, 9, 21, 17), SelectOp.Replace)?
+    ed.fill(Rgba.black(), 1.0, BlendMode.Normal)?
+    ed.deselect()?
+    let layer = ed.add_adjustment("a", move Adjust.Invert)?
+    let base = ed.doc.layers[0].id
+    let start = digest(ed.doc)
+    for k in 0u32..17 {
+        ed.set_adjustment(layer, move some_adjust(k))?
+        let shown = ed.doc.composite()
+        let made = digest(ed.doc)
+        ed.undo()?
+        assert digest(ed.doc) == start
+        ed.redo()?
+        assert digest(ed.doc) == made
+        assert ed.doc.composite().pixels == shown.pixels
+        ed.undo()?
+        ed.select_layer(base)?
+        ed.adjust(some_adjust(k))?
+        if k != 10 { ed.undo()? }
+        assert digest(ed.doc) == start
+    }
+    for k in 0u32..11 {
+        ed.filter(some_filter(k))?
+        let made = digest(ed.doc)
+        assert made != start
+        ed.undo()?
+        assert digest(ed.doc) == start
+        ed.redo()?
+        assert digest(ed.doc) == made
+        ed.undo()?
+    }
+}
+
+priv fn random_edit(mut ed: Editor, s: u32) fails { EditError } {
+    let n = ed.doc.layers.len()
+    let id = if n == 0 { 0 } else { ed.doc.layers[(s / 64).to_u64() % n].id }
+    let x = ((s >> 8) % 160).to_i32() - 20
+    let y = ((s >> 16) % 110).to_i32() - 20
+    let c = Rgba { r: (s & 255).to_u8(), g: ((s >> 9) & 255).to_u8(), b: ((s >> 17) & 255).to_u8(), a: 255 }
+    match s % 50 {
+        0 => { let _ = ed.add_layer("L")? },
+        1 => { let _ = ed.add_image_layer("I", move Image.filled(30, 20, c), x, y)? },
+        2 => { let _ = ed.add_group("G")? },
+        3 => ed.delete_layer(id)?,
+        4 => { let _ = ed.duplicate_layer(id)? },
+        5 => ed.reorder_layer(id, (s >> 12).to_u64() % n)?,
+        6 => ed.set_parent(id, ed.doc.layers[(s >> 12).to_u64() % n].id)?,
+        7 => ed.set_opacity(id, 0.25)?,
+        8 => ed.set_blend(id, blend_modes()[(s >> 10).to_u64() % blend_modes().len()])?,
+        9 => ed.merge_down(id)?,
+        10 => ed.merge_visible()?,
+        11 => ed.add_mask(id)?,
+        12 => ed.apply_mask(id)?,
+        13 => ed.invert_mask(id)?,
+        14 => ed.fill(c, 0.7, BlendMode.Normal)?,
+        15 => ed.clear()?,
+        16 => ed.select_rect(Rect.new(x, y, 40, 30), SelectOp.Replace)?,
+        17 => ed.select_ellipse(Rect.new(x, y, 30, 40), SelectOp.Add)?,
+        18 => ed.deselect()?,
+        19 => ed.move_layer(id, 7, -9)?,
+        20 => ed.move_selection_pixels(11, 4)?,
+        21 => ed.stroke(Brush { size: 15.0, hardness: 0.4, color: c, ..Brush.default() }, [StrokePoint { x: x.to_f32(), y: y.to_f32(), pressure: 0.6 }, StrokePoint { x: 50.0, y: 40.0, pressure: 1.0 }])?,
+        22 => ed.stroke(Brush { size: 9.0, erase: true, ..Brush.default() }, [StrokePoint { x: x.to_f32(), y: y.to_f32(), pressure: 1.0 }, StrokePoint { x: 90.0, y: 10.0, pressure: 1.0 }])?,
+        23 => ed.stroke(Brush { size: 9.0, target_mask: true, ..Brush.default() }, [StrokePoint { x: x.to_f32(), y: y.to_f32(), pressure: 1.0 }])?,
+        24 => ed.bucket(x, y, c, 20, true)?,
+        25 => { let _ = ed.cut_selection()? },
+        26 => ed.select_layer(id)?,
+        27 => ed.crop(Rect.new(x / 4, y / 4, 120, 80))?,
+        28 => ed.resize_image(130, 85, Resample.Bicubic)?,
+        29 => ed.resize_canvas(140, 90, 0.5, 1.0)?,
+        30 => ed.rotate_canvas(1)?,
+        31 => ed.flip_canvas(false)?,
+        32 => ed.transform_layer(id, Transform { scale_x: 1.2, scale_y: 0.8, degrees: 30.0, dx: 3.0, dy: 1.0 }, Resample.Bilinear)?,
+        33 => ed.filter(some_filter(s >> 7))?,
+        34 => ed.adjust(some_adjust(s >> 7))?,
+        35 => ed.shape(Shape.Ellipse { r: Rect.new(x, y, 30, 22) }, ShapeStyle { fill: .Some(c), stroke: .Some(Rgba.black()), stroke_width: 3.0 })?,
+        36 => ed.flip_layer(id, true)?,
+        37 => ed.set_fill(id, 0.6)?,
+        38 => ed.set_visible(id, (s >> 20) % 3 > 0)?,
+        39 => ed.set_clipped(id, (s >> 20) % 2 == 0)?,
+        40 => ed.set_adjustment(id, move some_adjust(s >> 5))?,
+        41 => ed.set_mask_enabled(id, (s >> 20) % 2 == 0)?,
+        42 => ed.rename_layer(id, "N${s % 5}")?,
+        43 => ed.gradient(Gradient { kind: GradientKind.Radial, x0: 40.0, y0: 30.0, x1: 90.0, y1: 60.0, from: c, to: Rgba.clear(), opacity: 0.8, mode: BlendMode.Overlay })?,
+        44 => { let _ = ed.paste("P", move ed.copy_selection()?)? },
+        45 => ed.feather_selection(2.5)?,
+        46 => ed.grow_selection(3)?,
+        48 => ed.set_mask_all(id, (s >> 20) % 2 == 0)?,
+        47 => ed.set_resolution(72.0 + (s % 9).to_f32())?,
+        _ => { let _ = ed.add_adjustment("Adj", move some_adjust(s >> 6))? },
+    }
+}
+
+test "any run of edits can be undone and redone exactly" {
+    for seed in 1u32..9 {
+        let ed = white_editor(140, 90)?
+        let states: Vec<u64> = [digest(ed.doc)]
+        let s = seed * 7919
+        for _ in 0i32..45 {
+            s = next_random(s)
+            if ed.doc.layers.len() == 0 || ed.doc.layers.len() > 12 { ed.flatten() ?? { let _ = ed.add_layer("L")? } }
+            else { random_edit(mut ed, s) ?? () }
+            let at = ed.history_position()
+            while states.len() <= at { states.push(digest(ed.doc)) }
+            // A refused edit must leave no trace.
+            assert states[at] == digest(ed.doc)
+        }
+        let n = ed.history_position()
+        for k in 0..n {
+            ed.undo()?
+            assert states[n - 1 - k] == digest(ed.doc)
+        }
+        for k in 0..n {
+            ed.redo()?
+            assert states[k + 1] == digest(ed.doc)
+        }
+    }
+}
+
+test "the resolution can be undone, and a bad one is refused" {
+    let ed = white_editor(8, 8)?
+    let was = ed.doc.dpi
+    ed.set_resolution(300.0)?
+    assert ed.doc.dpi == 300.0
+    ed.undo()?
+    assert ed.doc.dpi == was
+    ed.redo()?
+    assert ed.doc.dpi == 300.0
+    for v in [0.0f32, -5.0, 30001.0, 0.0 / 0.0] {
+        let refused = false
+        try { ed.set_resolution(v)? } catch { EditError.BadArgument => { refused = true }, e => fail e }
+        assert refused
+    }
+    assert ed.history_position() == 1
+}
+
+test "a joined step undoes at once" {
+    let ed = white_editor(24, 24)?
+    let start = digest(ed.doc)
+    ed.begin_step("New Layer")
+    let id = ed.add_layer("new")?
+    ed.set_opacity(id, 0.65)?
+    ed.set_blend(id, BlendMode.Screen)?
+    ed.fill(red(), 1.0, BlendMode.Normal)?
+    ed.end_step()
+    let made = digest(ed.doc)
+    assert ed.history_position() == 1
+    assert ed.history_labels()[0] == "New Layer"
+    ed.undo()?
+    assert ed.doc.layers.len() == 1
+    assert digest(ed.doc) == start
+    ed.redo()?
+    assert digest(ed.doc) == made
+    assert !ed.can_redo()
+}
+
+test "a cancelled or empty step keeps the document, the active layer and the redo steps" {
+    let ed = white_editor(24, 24)?
+    let base = ed.doc.active
+    ed.fill(red(), 1.0, BlendMode.Normal)?
+    let red_doc = digest(ed.doc)
+    ed.undo()?
+    let start = digest(ed.doc)
+    ed.begin_step("Fails")
+    let id = ed.add_layer("a")?
+    ed.fill(blue(), 1.0, BlendMode.Normal)?
+    let refused = false
+    try { ed.set_parent(id, id)? } catch { EditError.BadArgument => { refused = true }, e => fail e }
+    assert refused
+    ed.cancel_step()
+    assert digest(ed.doc) == start
+    assert ed.doc.active == base
+    assert ed.history_position() == 0
+    ed.begin_step("Nothing")
+    ed.end_step()
+    // Calls without a step under way do nothing.
+    ed.end_step()
+    ed.cancel_step()
+    assert ed.can_redo()
+    ed.redo()?
+    assert digest(ed.doc) == red_doc
+}
+
+test "an inner step can be cancelled alone, and undo waits for the end" {
+    let ed = white_editor(24, 24)?
+    let start = digest(ed.doc)
+    ed.begin_step("Outer")
+    let _ = ed.add_layer("a")?
+    let one = digest(ed.doc)
+    ed.begin_step("Inner")
+    let _ = ed.add_layer("b")?
+    ed.resize_canvas(10, 40, 0.0, 0.0)?
+    ed.cancel_step()
+    assert digest(ed.doc) == one
+    let refused = false
+    try { ed.undo()? } catch { EditError.BadArgument => { refused = true }, e => fail e }
+    assert refused
+    assert digest(ed.doc) == one
+    ed.end_step()
+    assert ed.history_position() == 1
+    ed.undo()?
+    assert digest(ed.doc) == start
+}
+
+test "a stroke belongs to the step it was painted in" {
+    let ed = white_editor(40, 40)?
+    let start = digest(ed.doc)
+    ed.begin_step("Paint")
+    ed.stroke(Brush.default(), [StrokePoint { x: 5.0, y: 5.0, pressure: 1.0 }, StrokePoint { x: 30.0, y: 30.0, pressure: 1.0 }])?
+    assert digest(ed.doc) != start
+    ed.cancel_step()
+    assert digest(ed.doc) == start
+    assert !ed.can_undo()
+}
+
+test "the step limit counts joined steps as one" {
+    let ed = white_editor(8, 8)?
+    let id = ed.doc.active
+    for k in 0u32..105 {
+        ed.begin_step("S${k}")
+        ed.rename_layer(id, "a${k}")?
+        ed.rename_layer(id, "b${k}")?
+        ed.end_step()
+    }
+    assert ed.history_position() == HISTORY_STEPS
+    assert ed.history_labels()[0] == "S5"
+    ed.go_to_history(0)?
+    assert ed.doc.layers[0].name == "b4"
+}
+
+test "random joined edits undo, redo and cancel exactly" {
+    for seed in 1u32..7 {
+        let ed = white_editor(100, 70)?
+        let states: Vec<u64> = [digest(ed.doc)]
+        let s = seed * 104729
+        for round in 0u32..14 {
+            ed.begin_step("R")
+            for _ in 0i32..5 {
+                s = next_random(s)
+                if ed.doc.layers.len() == 0 || ed.doc.layers.len() > 10 { ed.flatten() ?? { let _ = ed.add_layer("L")? } }
+                else { random_edit(mut ed, s) ?? () }
+            }
+            if round % 3 == 1 { ed.cancel_step() } else { ed.end_step() }
+            let at = ed.history_position()
+            while states.len() <= at { states.push(digest(ed.doc)) }
+            assert states[at] == digest(ed.doc)
+        }
+        let n = ed.history_position()
+        assert n > 0
+        for k in 0..n {
+            ed.undo()?
+            assert states[n - 1 - k] == digest(ed.doc)
+        }
+        for k in 0..n {
+            ed.redo()?
+            assert states[k + 1] == digest(ed.doc)
+        }
+    }
+}

@@ -1,0 +1,132 @@
+namespace photobleed.engine
+
+priv fn compare_bands(d: Document, r: Rect) {
+    let expected = Image.new(r.w, r.h)
+    render_bands(d, r, r.intersect(d.rect()), mut expected)
+    let actual = d.composite_rect(r)
+    assert actual.pixels.view_of() == expected.pixels.view_of()
+}
+
+priv fn varied_layer(w: i32, h: i32) -> Image {
+    let im = Image.new(w,h)
+    for i in 0..im.pixels.len() / 4 {
+        im.pixels[i * 4] = ((i * 3 + 87) % 256).to_u8()
+        im.pixels[i * 4 + 1] = ((i * 31 + 220) % 256).to_u8()
+        im.pixels[i * 4 + 2] = ((i * 29) % 256).to_u8()
+        im.pixels[i * 4 + 3] = ((i * 71) % 256).to_u8()
+    }
+    im
+}
+
+test "one visible layer matches band rendering across offsets and transparent RGB" {
+    let d = Document.from_image("sample", move varied_layer(17, 69))?
+    compare_bands(d, d.rect())
+    d.add_image("hidden", move Image.filled(17, 69, Rgba.white()), 0, 0)
+    d.layers[1].visible = false
+    d.layers[0].mask = .Some(move Mask.filled(17, 69, 0))
+    d.layers[0].mask_enabled = false
+    for offset in -5i32..6 {
+        d.layers[0].x = offset
+        d.layers[0].y = -offset
+        for mode in [BlendMode.Normal, BlendMode.Screen, BlendMode.LinearDodge, BlendMode.Dissolve] {
+            d.layers[0].blend = mode
+            compare_bands(d, Rect.new(-4, 1, 21, 72))
+            compare_bands(d, Rect.new(3, -5, 11, 22))
+        }
+    }
+}
+
+test "partial opacity and masks match the floating point compositor" {
+    let d = Document.from_image("sample", move varied_layer(45, 70))?
+    let mask = Mask.filled(45, 70, 0)
+    for i in 0..mask.data.len() { mask.data[i] = ((i / 9 * 97) % 256).to_u8() }
+    d.layers[0].mask = .Some(move mask)
+    for enabled in [true, false] {
+        d.layers[0].mask_enabled = enabled
+        for opacity in [0.0f32, 0.001f32, 0.5f32, 0.65f32, 1.0f32] {
+            d.layers[0].opacity = opacity
+            d.layers[0].fill = 0.77
+            compare_bands(d, d.rect())
+        }
+    }
+}
+
+test "opaque backdrop, mask and offset blends match the floating point compositor" {
+    let im = varied_layer(48, 69)
+    for i in 0..im.pixels.len() / 4 { im.pixels[4 * i + 3] = 255 }
+    let d = Document.from_image("base", move im)?
+    d.add_image("sample", move varied_layer(45, 70), 2, -3)
+    let mask = Mask.filled(48, 69, 0)
+    for i in 0..mask.data.len() { mask.data[i] = ((i * 193) % 256).to_u8() }
+    d.layers[1].mask = .Some(move mask)
+    for mode in [BlendMode.Normal, BlendMode.Multiply, BlendMode.Screen] {
+        d.layers[1].blend = mode
+        for enabled in [true, false] {
+            d.layers[1].mask_enabled = enabled
+            for opacity in [0.5f32, 0.65f32, 1.0f32] {
+                d.layers[1].opacity = opacity
+                compare_bands(d, Rect.new(-3, -2, 48, 73))
+                d.layers[1].fill = 0.55
+                compare_bands(d, d.rect())
+                d.layers[1].fill = 1.0
+            }
+        }
+    }
+    // A late non-opaque backdrop must select the floating point path before blending.
+    d.layers[0].image.set(31, 65, Rgba.clear())
+    compare_bands(d, d.rect())
+}
+
+test "preview box weights include partial alpha and the end of odd rows" {
+    let im = varied_layer(61, 43)
+    let preview = thumbnail(im, 8)
+    for y in 0..preview.height {
+        for x in 0..preview.width {
+            let r = 0u64
+            let g = 0u64
+            let b = 0u64
+            let a = 0u64
+            let n = 0u64
+            for sy in y * im.height / preview.height..(y + 1) * im.height / preview.height {
+                for sx in x * im.width / preview.width..(x + 1) * im.width / preview.width {
+                    let p = im.get(sx, sy)
+                    r += p.r.to_u64() * p.a.to_u64()
+                    g += p.g.to_u64() * p.a.to_u64()
+                    b += p.b.to_u64() * p.a.to_u64()
+                    a += p.a.to_u64()
+                    n += 1
+                }
+            }
+            let expected = Rgba { r: ((r + a / 2) / a).to_u8(), g: ((g + a / 2) / a).to_u8(), b: ((b + a / 2) / a).to_u8(), a: ((a + n / 2) / n).to_u8() }
+            assert preview.get(x, y) == expected
+        }
+    }
+    assert thumbnail(im, 61).get(0, 0) == Rgba.clear()
+    assert thumbnail(Image.filled(255, 257, Rgba.white()), 1).get(0, 0) == Rgba.white()
+}
+
+test "many layers retain floating point colour across masks, offsets and short rows" {
+    let base = varied_layer(59, 67)
+    for i in 0..base.pixels.len() / 4 { base.pixels[4 * i + 3] = 255 }
+    let d = Document.from_image("base", move base)?
+    d.add_image("blue", move varied_layer(59,67), 0, 0)
+    d.layers[1].opacity = 0.65
+    d.add_image("red", move varied_layer(36,36), -2, 7)
+    d.layers[2].blend = BlendMode.Multiply
+    d.layers[2].fill = 0.77
+    let mask = Mask.filled(59, 67, 0)
+    for i in 0..mask.data.len() { mask.data[i] = ((i * 193) % 256).to_u8() }
+    d.layers[2].mask = .Some(move mask)
+    d.add_image("warm", move varied_layer(39,70), 13, -2)
+    d.layers[3].blend = BlendMode.Screen
+    d.layers[3].opacity = 0.5
+    d.add_image("thin", move varied_layer(3,55), 30, 0)
+    for width in 7i32..24 { compare_bands(d, Rect.new(18, 8, width, 43)) }
+    compare_bands(d, Rect.new(-3, -2, 69, 71))
+    let out = Image.new(59, 67)
+    assert render_flat(d, d.rect(), d.rect(), mut out)
+    assert out.pixels == d.composite().pixels
+    d.layers[0].image.set(58, 66, Rgba.clear())
+    assert !render_flat(d, d.rect(), d.rect(), mut out)
+    compare_bands(d, d.rect())
+}

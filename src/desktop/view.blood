@@ -1,0 +1,182 @@
+namespace photobleed
+
+// PhotoCraft's view uses one zoom ratio and measures pan in window coordinates.
+// All pointer tools share this mapping, including negative off-canvas points.
+const LEFT: i32 = 52
+const TOP: i32 = 106
+const SIDE: i32 = 258
+const FOOT: i32 = 30
+
+@derive(Copy, Eq)
+enum Tool { Move, Marquee, Oval, Lasso, Wand, Crop, Picker, Brush, Eraser, Bucket, Gradient, Type, Line, Box, Ellipse, Hand, Zoom }
+
+fn tools() -> [Tool; 17] {
+    [.Move,.Marquee,.Oval,.Lasso,.Wand,.Crop,.Picker,.Brush,.Eraser,.Bucket,.Gradient,.Type,.Line,.Box,.Ellipse,.Hand,.Zoom]
+}
+
+fn Tool.name(t: Tool) -> str {
+    match t {
+        .Move => "Move", .Marquee => "Marquee", .Oval => "Oval select", .Lasso => "Lasso",
+        .Wand => "Magic wand", .Crop => "Crop", .Picker => "Eyedropper", .Brush => "Brush",
+        .Eraser => "Eraser", .Bucket => "Paint bucket", .Gradient => "Gradient", .Type => "Type",
+        .Line => "Line", .Box => "Rectangle", .Ellipse => "Ellipse", .Hand => "Hand", .Zoom => "Zoom"
+    }
+}
+
+fn Tool.key(t: Tool) -> str {
+    match t {
+        .Move => "V", .Marquee => "M", .Oval => "Shift M", .Lasso => "L", .Wand => "W",
+        .Crop => "C", .Picker => "I", .Brush => "B", .Eraser => "E", .Bucket => "G",
+        .Gradient => "Shift G", .Type => "T", .Line => "Shift U", .Box => "U", .Ellipse => "O",
+        .Hand => "H", .Zoom => "Z"
+    }
+}
+
+fn Tool.hint(t: Tool) -> str {
+    match t {
+        .Move => "Drag the layer or selected pixels. Nudge with arrow keys.",
+        .Marquee | .Oval | .Wand | .Lasso => "Shift adds to the selection. Alt subtracts. Ctrl D deselects.",
+        .Crop => "Drag a rectangle to crop. Esc cancels the drag.",
+        .Picker => "Click to sample the visible color.",
+        .Brush | .Eraser => "Drag to paint. [ and ] change size. Alt samples a color.",
+        .Bucket => "Click to fill an area with the foreground color.",
+        .Gradient => "Drag between the start and end colors.",
+        .Type => "Click to place text on a new raster layer.",
+        .Line | .Box | .Ellipse => "Drag to draw. Hold Shift to constrain the shape.",
+        .Hand => "Drag to pan. Use the wheel to zoom.",
+        .Zoom => "Click to zoom in. Alt click to zoom out. Ctrl 0 fits the image."
+    }
+}
+
+@derive(Copy)
+struct View {
+    w: i32 = 1190, h: i32 = 780,
+    x: f64 = 0.0, y: f64 = 0.0, zoom: f64 = 1.0,
+    fitted: bool = true
+}
+
+fn View.bounds(v: View) -> engine.Rect { engine.Rect.new(LEFT,TOP,v.w-LEFT-SIDE,v.h-TOP-FOOT) }
+fn View.cx(v: View) -> f64 { LEFT.to_f64() + v.bounds().w.to_f64()/2.0 }
+fn View.cy(v: View) -> f64 { TOP.to_f64() + v.bounds().h.to_f64()/2.0 }
+fn View.point(v: View, x: i32, y: i32) -> engine.Point {
+    engine.Point { x: ((x.to_f64() - v.x) / v.zoom).to_f32(), y: ((y.to_f64() - v.y) / v.zoom).to_f32() }
+}
+fn View.screen_x(v: View, x: f32) -> f64 { v.x + v.zoom * x.to_f64() }
+fn View.screen_y(v: View, y: f32) -> f64 { v.y + v.zoom * y.to_f64() }
+
+fn View.center(mut v: View, w: i32, h: i32, fit: bool) {
+    v.fitted = fit
+    let r = v.bounds()
+    let scale = std.num.min((r.w-60).to_f64()/w.to_f64(), (r.h-60).to_f64()/h.to_f64())
+    v.zoom = if fit { scale.clamp(0.005,32.0) } else { 1.0 }
+    v.x = (v.cx() - w.to_f64()*v.zoom/2.0).floor()
+    v.y = (v.cy() - h.to_f64()*v.zoom/2.0).floor()
+}
+
+fn View.magnify(mut v: View, x: f64, y: f64, factor: f64) {
+    let next = (v.zoom * factor).clamp(0.005,64.0)
+    v.x = x - (x-v.x)*next/v.zoom
+    v.y = y - (y-v.y)*next/v.zoom
+    v.zoom = next
+    v.fitted = false
+}
+
+fn contains(r: engine.Rect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h
+}
+
+fn drag_rect(a: engine.Point, b: engine.Point) -> engine.Rect {
+    let x = std.num.min(a.x,b.x).floor().to_i32()
+    let y = std.num.min(a.y,b.y).floor().to_i32()
+    engine.Rect.new(x,y,std.num.max(a.x,b.x).floor().to_i32()-x+1,std.num.max(a.y,b.y).floor().to_i32()-y+1)
+}
+
+fn rgb(c: engine.Rgba) -> u32 { (c.r.to_u32()<<16) | (c.g.to_u32()<<8) | c.b.to_u32() }
+fn color(n: u32) -> engine.Rgba {
+    engine.Rgba { r: ((n>>16)&255).to_u8(), g: ((n>>8)&255).to_u8(), b: (n&255).to_u8(), a: 255 }
+}
+
+fn hex(c: engine.Rgba) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#")
+    b.push_hex(rgb(c).to_u64(),6,.Upper)
+    b.into_str() ?? ""
+}
+
+fn spectrum(h: f64) -> engine.Rgba {
+    let at = h.clamp(0.0,1.0)*6.0
+    let f = at - at.floor()
+    let a = channel(f).to_u32()
+    let b = 255u32-a
+    color(match at.to_i32() {
+        0 => 0xff0000 | (a<<8), 1 => (b<<16) | 0xff00, 2 => 0xff00 | a,
+        3 => (b<<8) | 255, 4 => (a<<16) | 255, 5 => 0xff0000 | b, _ => 0xff0000
+    })
+}
+
+fn tone(hue: engine.Rgba, saturation: f64, value: f64) -> engine.Rgba {
+    let s = saturation.clamp(0.0,1.0)
+    let v = value.clamp(0.0,1.0)
+    let white = v*(1.0-s)
+    let tint = v*s/255.0
+    engine.Rgba { r: channel(white+hue.r.to_f64()*tint), g: channel(white+hue.g.to_f64()*tint), b: channel(white+hue.b.to_f64()*tint), a: 255 }
+}
+
+@derive(Eq)
+enum Action {
+    None, Command(str), MenuItem(str), Menu(i32), Tool(Tool), Foreground, Background, Swatch(u32), Hue, Tone,
+    Layer(u64), Eye(u64), Lock(u64), Mask(u64), History(u64), LayersTab, HistoryTab, Paint, Pan
+}
+
+struct Hit { r: engine.Rect, action: Action, tip: str }
+
+struct Ui {
+    view: View = View {},
+    tool: Tool = .Brush,
+    x: i32 = -1, y: i32 = -1,
+    size: i32 = 26, opacity: i32 = 100, hardness: i32 = 85, flow: i32 = 100,
+    tolerance: i32 = 32, radial: bool = false, outline: bool = false,
+    font: str = "Sans", type_size: i32 = 56,
+    foreground: engine.Rgba, background: engine.Rgba,
+    hue: f64 = 0.605, sat: f64 = 0.82, value: f64 = 0.95,
+    status: str = "", path: str = "", modified: bool = false, native: bool = false,
+    history: bool = false, scroll: i32 = 0, target_mask: bool = false,
+    menu: i32 = -1, shift: bool = false, alt: bool = false, space: bool = false, drag: Action = .None, drag_button: u32 = 0,
+    start: engine.Point = engine.Point { x: 0.0, y: 0.0 },
+    trail: Vec<engine.Point> = [],
+    hits: Vec<Hit> = []
+}
+
+fn Ui.new() -> Ui {
+    Ui { foreground: tone(spectrum(0.605),0.82,0.95), background: engine.Rgba.white() }
+}
+
+fn Ui.set_color(mut u: Ui, c: engine.Rgba) {
+    u.foreground = c
+    let r = c.r.to_f64()
+    let g = c.g.to_f64()
+    let b = c.b.to_f64()
+    let hi = std.num.max(r,std.num.max(g,b))
+    let diff = hi - std.num.min(r,std.num.min(g,b))
+    u.value = hi/255.0
+    u.sat = if hi == 0.0 { 0.0 } else { diff/hi }
+    if diff > 0.0 {
+        let h = if hi == r { (g-b)/diff } else if hi == g { 2.0+(b-r)/diff } else { 4.0+(r-g)/diff }
+        u.hue = if h < 0.0 { 1.0+h/6.0 } else { h/6.0 }
+    }
+}
+
+fn Ui.over(u: Ui, r: engine.Rect) -> bool { contains(r,u.x,u.y) }
+
+fn Ui.hit(mut u: Ui, r: engine.Rect, action: Action, tip: str) -> bool {
+    u.hits.push(Hit { r, action: action.clone(), tip: tip.clone() })
+    u.over(r)
+}
+
+fn Ui.target(u: Ui) -> Action {
+    for n in 0..u.hits.len() {
+        let entry: view Hit = u.hits[u.hits.len()-n-1]
+        if u.over(entry.r) { return entry.action.clone() }
+    }
+    .None
+}

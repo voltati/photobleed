@@ -1,0 +1,177 @@
+namespace photobleed.engine
+
+priv fn solid(r: u8, g: u8, b: u8, a: u8) -> Rgba { Rgba { r: r, g: g, b: b, a: a } }
+
+/// A grey document with one layer of `top` over it.
+priv fn two_layers(bottom: Rgba, top: Rgba, mode: BlendMode) -> Document {
+    let d = Document.with_background(2, 2, bottom) ?? never_doc()
+    let id = d.add_image("top", move Image.filled(2, 2, top), 0, 0)
+    let i = d.index_of(id) ?? 0
+    d.layers[i].blend = mode
+    d
+}
+
+priv fn never_doc() -> Document {
+    Document { name: "", width: 1, height: 1, dpi: 72.0, layers: [], active: 0, selection: .None, next_id: 1 }
+}
+
+test "normal mixes by alpha" {
+    let d = two_layers(solid(0, 0, 0, 255), solid(255, 255, 255, 128), BlendMode.Normal)
+    assert d.composite().get(1, 1) == solid(128, 128, 128, 255)
+}
+
+test "blend modes on known values" {
+    let b = solid(64, 128, 192, 255)
+    let s = solid(192, 128, 64, 255)
+    assert two_layers(b, s, BlendMode.Multiply).composite().get(0, 0) == solid(48, 64, 48, 255)
+    assert two_layers(b, s, BlendMode.Screen).composite().get(0, 0) == solid(208, 192, 208, 255)
+    assert two_layers(b, s, BlendMode.Difference).composite().get(0, 0) == solid(128, 0, 128, 255)
+    assert two_layers(b, s, BlendMode.LinearDodge).composite().get(0, 0) == solid(255, 255, 255, 255)
+    assert two_layers(b, s, BlendMode.LinearBurn).composite().get(0, 0) == solid(1, 1, 1, 255)
+    assert two_layers(b, s, BlendMode.Darken).composite().get(0, 0) == solid(64, 128, 64, 255)
+    assert two_layers(b, s, BlendMode.Xor).composite().get(0, 0) == solid(128, 0, 128, 255)
+}
+
+test "hard mix and vivid light corners match upstream" {
+    assert hard_mix(1.0, 0.0) == 1.0
+    assert hard_mix(0.0, 1.0) == 0.0
+    assert hard_mix(0.6, 0.6) == 1.0
+    assert hard_mix(0.3, 0.3) == 0.0
+    assert vivid_light(1.0, 0.0) == 0.0
+    assert vivid_light(0.0, 1.0) == 1.0
+    assert color_burn(0.999999, 0.0) == 1.0
+    assert color_dodge(0.000001, 1.0) == 0.0
+    assert (color_dodge(0.25, 0.5) - 0.5).abs() < 0.000001
+}
+
+test "every mode stays in range" {
+    for m in blend_modes() {
+        for i in 0..6 {
+            for j in 0..6 {
+                let cb = rgb(i.to_f32() / 5.0, j.to_f32() / 5.0, 0.3)
+                let cs = rgb(j.to_f32() / 5.0, 0.7, i.to_f32() / 5.0)
+                let o = blend_rgb(m, cb, cs)
+                assert o.min3() >= -0.0001 && o.max3() <= 1.0001
+            }
+        }
+    }
+}
+
+test "the luminosity modes keep luminosity" {
+    let cb = rgb(0.2, 0.5, 0.9)
+    let cs = rgb(0.8, 0.1, 0.3)
+    assert (lum(blend_rgb(BlendMode.Color, cb, cs)) - lum(cb)).abs() < 0.001
+    assert (lum(blend_rgb(BlendMode.Hue, cb, cs)) - lum(cb)).abs() < 0.001
+    assert (lum(blend_rgb(BlendMode.Luminosity, cb, cs)) - lum(cs)).abs() < 0.001
+}
+
+test "hidden layers, masks and offsets" {
+    let d = two_layers(solid(0, 0, 0, 255), solid(255, 0, 0, 255), BlendMode.Normal)
+    let m = Mask.filled(2, 2, 255)
+    m.set(0, 0, 0)
+    d.layers[1].mask = .Some(move m)
+    assert d.composite().get(0, 0) == solid(0, 0, 0, 255)
+    assert d.composite().get(1, 0) == solid(255, 0, 0, 255)
+    d.layers[1].mask_enabled = false
+    assert d.composite().get(0, 0) == solid(255, 0, 0, 255)
+    d.layers[1].x = 1
+    assert d.composite().get(0, 0) == solid(0, 0, 0, 255)
+    d.layers[1].x = -1
+    assert d.composite().get(0, 1) == solid(255, 0, 0, 255)
+    assert d.composite().get(1, 1) == solid(0, 0, 0, 255)
+    d.layers[1].visible = false
+    assert d.composite().get(0, 1) == solid(0, 0, 0, 255)
+}
+
+test "a clipped layer shows only on its base" {
+    let d = Document.new(3, 1)?
+    let base = Image.new(3, 1)
+    base.set(1, 0, solid(0, 0, 255, 128))
+    d.add_image("base", move base, 0, 0)
+    d.add_image("clip", move Image.filled(3, 1, solid(255, 0, 0, 255)), 0, 0)
+    d.layers[1].clipped = true
+    let out = d.composite()
+    assert out.get(0, 0).a == 0
+    assert out.get(1, 0) == solid(255, 0, 0, 128)
+}
+
+test "group opacity applies to the group as one" {
+    let d = Document.with_background(1, 1, solid(0, 0, 0, 255))?
+    d.add_image("a", move Image.filled(1, 1, solid(255, 255, 255, 255)), 0, 0)
+    d.add_image("b", move Image.filled(1, 1, solid(255, 255, 255, 255)), 0, 0)
+    let g = d.push_layer(move Layer.group("g"))
+    d.layers[1].parent = g
+    d.layers[2].parent = g
+    d.layers[3].opacity = 0.5
+    assert d.composite().get(0, 0) == solid(128, 128, 128, 255)
+    d.layers[3].blend = BlendMode.Normal
+    assert d.composite().get(0, 0) == solid(128, 128, 128, 255)
+    d.layers[3].visible = false
+    assert d.composite().get(0, 0) == solid(0, 0, 0, 255)
+}
+
+test "a pass-through group blends its children with the backdrop" {
+    let d = Document.with_background(1, 1, solid(100, 100, 100, 255))?
+    d.add_image("m", move Image.filled(1, 1, solid(128, 128, 128, 255)), 0, 0)
+    let g = d.push_layer(move Layer.group("g"))
+    d.layers[1].parent = g
+    d.layers[1].blend = BlendMode.Multiply
+    assert d.composite().get(0, 0) == solid(50, 50, 50, 255)
+    // Isolated, Multiply has nothing below it.
+    d.layers[2].blend = BlendMode.Normal
+    assert d.composite().get(0, 0) == solid(128, 128, 128, 255)
+}
+
+test "adjustment layers change what is below" {
+    let d = Document.with_background(1, 1, solid(10, 20, 30, 255))?
+    d.push_layer(move Layer.adjustment("Invert", move Adjust.Invert))
+    assert d.composite().get(0, 0) == solid(245, 235, 225, 255)
+    d.layers[1].opacity = 0.0
+    assert d.composite().get(0, 0) == solid(10, 20, 30, 255)
+}
+
+test "fill below 100 percent changes the special eight" {
+    // Linear Dodge at Fill 50% adds half the source.
+    let d = two_layers(solid(100, 100, 100, 255), solid(100, 100, 100, 255), BlendMode.LinearDodge)
+    d.layers[1].fill = 0.5
+    assert d.composite().get(0, 0) == solid(150, 150, 150, 255)
+}
+
+test "dissolve draws whole pixels" {
+    let d = Document.with_background(64, 64, solid(0, 0, 0, 255))?
+    d.add_image("d", move Image.filled(64, 64, solid(255, 255, 255, 128)), 0, 0)
+    d.layers[1].blend = BlendMode.Dissolve
+    let out = d.composite()
+    let on: u64 = 0
+    for y in 0i32..64 {
+        for x in 0i32..64 {
+            let v = out.get(x, y).r
+            assert v == 0 || v == 255
+            if v == 255 { on = on + 1 }
+        }
+    }
+    assert on > 1850 && on < 2250
+}
+
+test "a part of the composite equals the same part of the whole" {
+    let d = Document.with_background(9, 150, solid(20, 90, 200, 255))?
+    let im = Image.new(9, 150)
+    for y in 0i32..150 {
+        for x in 0i32..9 { im.set(x, y, solid(y.to_u8(), (x * 20).to_u8(), 77, (y + x).to_u8())) }
+    }
+    d.add_image("t", move im, 0, 0)
+    d.layers[1].blend = BlendMode.SoftLight
+    let r = Rect.new(2, 50, 5, 90)
+    assert d.composite_rect(r).pixels == d.composite().cropped(r).pixels
+    // Outside the canvas is transparent.
+    assert d.composite_rect(Rect.new(-2, -2, 4, 4)).get(0, 0).a == 0
+    assert d.composite_rect(Rect.new(-2, -2, 4, 4)).get(2, 2) == d.composite().get(0, 0)
+}
+
+test "thumbnail fits and weighs by alpha" {
+    let im = Image.new(4, 2)
+    im.set(0, 0, solid(200, 0, 0, 255))
+    let t = thumbnail(im, 2)
+    assert t.width == 2 && t.height == 1
+    assert t.get(0, 0) == solid(200, 0, 0, 64)
+}

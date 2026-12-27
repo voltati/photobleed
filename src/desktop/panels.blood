@@ -1,0 +1,174 @@
+namespace photobleed
+
+fn shade(v: Canvas, x: i32, y: i32, w: i32, h: i32, vertical: bool) needs { Graphics } {
+    let a = x.to_f64()
+    let b = y.to_f64()
+    let p = if vertical { Draw.linear(a,b,a,b+h.to_f64()) } else { Draw.linear(a,b,a+w.to_f64(),b) }
+    defer Draw.free_pattern(p)
+    let k = if vertical { 0.0 } else { 1.0 }
+    Draw.stop(p,0.0,k,k,k,k)
+    Draw.stop(p,1.0,k,k,k,1.0-k)
+    Draw.pattern(v.c,p)
+    Draw.rectangle(v.c,a,b,w.to_f64(),h.to_f64())
+    Draw.fill(v.c)
+}
+
+fn colors(v: Canvas, mut u: Ui) needs { Graphics } {
+    let x = u.view.w-SIDE
+    v.box(x,76,SIDE,u.view.h-76-FOOT,PANEL)
+    v.caption("Color",x+13,87,56,TEXT,true)
+    let _ = u.hit(engine.Rect.new(x+75,82,94,29),.Foreground,"Choose foreground color")
+    v.text(hex(u.foreground),x+82,87,85,MUTED)
+    for i in 0..2i32 {
+        let fg = i == 0
+        let a = x+169+i*42
+        let hot = u.hit(engine.Rect.new(a,82,36,26),if fg { .Foreground } else { .Background },if fg { "Foreground" } else { "Background" })
+        v.tile(a,82,36,26,if hot { LIGHT } else { EDGE })
+        v.tile(a+2,84,32,22,rgb(if fg { u.foreground } else { u.background }))
+    }
+    let a = x+13
+    let _ = u.hit(engine.Rect.new(a,118,205,116),.Tone,"Saturation and brightness")
+    let _ = u.hit(engine.Rect.new(x+228,118,17,116),.Hue,"Hue")
+    v.box(a,118,205,116,rgb(spectrum(u.hue)))
+    shade(v,a,118,205,116,false)
+    shade(v,a,118,205,116,true)
+    for i in 0..116i32 { v.box(x+228,118+i,17,1,rgb(spectrum(i.to_f64()/115.0))) }
+    for i in 0..2i32 {
+        v.ink(if i == 0 { BASE } else { TEXT })
+        Draw.line_width(v.c,if i == 0 { 3.5 } else { 1.75 })
+        Draw.arc(v.c,a.to_f64()+204.0*u.sat,118.0+115.0*(1.0-u.value),5.0,0.0,6.284)
+        Draw.stroke(v.c)
+        Draw.rectangle(v.c,(x+226).to_f64(),116.0+115.0*u.hue,21.0,4.0)
+        Draw.stroke(v.c)
+    }
+    let swatches: [u32;10] = [0x16181d,0xffffff,0xfc5757,0xff9838,0xffd24f,0x52ce83,0x31c2c8,0x357cff,0x985af9,0xf268af]
+    for i in 0..10i32 {
+        let c = swatches[i.to_u64()]
+        let px = a+i*24
+        let hot = u.hit(engine.Rect.new(px-2,244,22,25),.Swatch(c),hex(color(c)))
+        if hot { v.tile(px-2,245,21,23,TEXT) }
+        v.tile(px,247,17,19,c)
+    }
+    v.box(x,278,SIDE,1,BASE)
+}
+
+priv fn eye(v: Canvas, x: i32, y: i32, visible: bool, hot: bool) needs { Graphics } {
+    Draw.save(v.c)
+    Draw.shift(v.c,x.to_f64(),y.to_f64())
+    Draw.line_width(v.c,1.5)
+    v.ink(if hot { LIGHT } else if visible { TEXT } else { MUTED })
+    if visible {
+        v.path([0,5,4,1,8,0,12,1,16,5,12,9,8,10,4,9,0,5])
+        Draw.arc(v.c,8.0,5.0,2.6,0.0,6.284)
+        Draw.fill(v.c)
+    } else {
+        v.path([1,4,4,7,8,8,12,7,15,4])
+    }
+    Draw.restore(v.c)
+}
+
+// Sample at thumbnail resolution, independent of the full size of each layer.
+fn thumb(v: Canvas, l: engine.Layer, x: i32, y: i32) needs { Graphics } {
+    let im: view engine.Image = l.image
+    if !l.is_pixel() || im.width == 0 || im.height == 0 {
+        v.tile(x,y,38,28,INSET)
+        v.caption(if l.is_group() { "Dir" } else { "fx" },x+9,y+6,25,LIGHT,true)
+        return
+    }
+    let scale = std.num.min(38.0/im.width.to_f64(),28.0/im.height.to_f64())
+    let w = std.num.max(1,(im.width.to_f64()*scale).to_i32())
+    let h = std.num.max(1,(im.height.to_f64()*scale).to_i32())
+    let small = engine.Image.new(w,h)
+    for j in 0..h {
+        for i in 0..w { small.set(i,j,im.get(i*im.width/w,j*im.height/h)) }
+    }
+    let a = x+(38-w)/2
+    let b = y+(28-h)/2
+    v.checker(a,b,w,h,4)
+    defer keep(small)
+    let p = pixbuf(small)
+    defer Gtk.unref(p)
+    Draw.save(v.c)
+    Draw.pixbuf(v.c,p,a.to_f64(),b.to_f64())
+    Cairo.paint(v.c)
+    Draw.restore(v.c)
+}
+
+priv fn layer_row(v: Canvas, mut u: Ui, l: engine.Layer, selected: bool, background: bool, x: i32, y: i32) needs { Graphics } {
+    let hot = u.hit(engine.Rect.new(x,y,SIDE,46),.Layer(l.id),l.name)
+    if selected || hot { v.box(x,y,SIDE,46,if selected { ACTIVE } else { HOVER }) }
+    if selected { v.box(x,y,3,46,BLUE) }
+    eye(v,x+12,y+18,l.visible,u.hit(engine.Rect.new(x+3,y,31,46),.Eye(l.id),"Toggle visibility"))
+    thumb(v,l,x+39,y+9)
+    let mark = if l.clipped { "↳ " } else if l.parent != 0 { "   " } else { "" }
+    v.caption("$mark${l.name}",x+86,y+15,if l.mask.is_some() { 96 } else { 128 },if l.visible { TEXT } else { MUTED },selected)
+    if l.mask.is_some() {
+        let over = u.hit(engine.Rect.new(x+184,y,38,46),.Mask(l.id),"Paint on the mask")
+        v.tile(x+186,y+9,32,28,if over || (selected && u.target_mask) { LIGHT } else { EDGE })
+        v.tile(x+188,y+11,28,24,INSET)
+        v.text(if l.mask_enabled { "M" } else { "×" },x+196,y+15,18,TEXT)
+    }
+    let hint = if l.locked { "Unlock layer" } else if background { "Convert Background to a movable layer" } else { "Lock layer" }
+    let lock = u.hit(engine.Rect.new(x+222,y,36,46),.Lock(l.id),hint)
+    if lock || l.locked || background {
+        v.tile(x+230,y+20,13,11,if lock { LIGHT } else { MUTED })
+        Draw.arc(v.c,(x+236).to_f64(),(y+19).to_f64(),4.0,3.14,6.28)
+        Draw.line_width(v.c,1.8)
+        Draw.stroke(v.c)
+    }
+    v.box(x+5,y+45,SIDE-10,1,INSET)
+}
+
+fn layers(v: Canvas, mut u: Ui, doc: engine.Document, labels: [str], position: u64) needs { Graphics } {
+    let x = u.view.w-SIDE
+    for i in 0..2i32 {
+        let history = i == 1
+        let a = x+9+i*74
+        let tab = if history { "History" } else { "Layers" }
+        let hot = u.hit(engine.Rect.new(a,280,71,35),if history { .HistoryTab } else { .LayersTab },tab)
+        v.caption(tab,a+7,289,64,if hot || u.history == history { TEXT } else { MUTED },true)
+        if u.history == history { v.box(a,312,65,2,BLUE) }
+    }
+    v.box(x,314,SIDE,1,BASE)
+    let bottom = u.view.h-FOOT-43
+    let start = if u.history { 320 } else { 357 }
+    let row = if u.history { 30 } else { 46 }
+    let count = if u.history { labels.len()+1 } else { doc.layers.len() }
+    let visible = (bottom-start)/row
+    u.scroll = std.num.clamp(u.scroll,0,std.num.max(0,count.to_i32()-visible))
+    if u.history {
+        for i in 0..visible {
+            let at = (u.scroll+i).to_u64()
+            if at >= count { break }
+            let y = start+i*row
+            let name = if at == 0 { "Start of history" } else { labels[at-1].clone() }
+            let hot = u.hit(engine.Rect.new(x,y,SIDE,row),.History(at),name)
+            if hot || at == position { v.box(x,y,SIDE,row,if hot { HOVER } else { ACTIVE }) }
+            v.text(name,x+15,y+7,SIDE-26,if at <= position { TEXT } else { MUTED })
+        }
+        action(v,mut u,x+14,bottom+8,108,"↶   Undo","Undo",false)
+        action(v,mut u,x+132,bottom+8,111,"↷   Redo","Redo",false)
+    } else {
+        if doc.index_of(doc.active) is .Some(k) {
+            let layer: view engine.Layer = doc.layers[k]
+            action(v,mut u,x+9,322,125,layer.blend.label(),"Blend mode…",false)
+            action(v,mut u,x+139,322,110,"Opacity ${(layer.opacity*100.0+0.5).to_i32()}%","Opacity…",false)
+        }
+        for i in 0..visible {
+            let at = (u.scroll+i).to_u64()
+            if at >= count { break }
+            let k = count-at-1
+            layer_row(v,mut u,doc.layers[k],doc.layers[k].id == doc.active,doc.is_background(doc.layers[k].id),x,start+i*row)
+        }
+        action(v,mut u,x+8,bottom+8,59,"+ New","New layer",false)
+        action(v,mut u,x+71,bottom+8,52,"Mask","Add mask",false)
+        action(v,mut u,x+127,bottom+8,30,"↑","Raise layer",false)
+        action(v,mut u,x+161,bottom+8,30,"↓","Lower layer",false)
+        action(v,mut u,x+195,bottom+8,56,"Delete","Delete layer",false)
+    }
+    if count.to_i32() > visible && visible > 0 {
+        let n = count.to_i32()
+        v.box(u.view.w-4,start+u.scroll*visible*row/n,3,visible*visible*row/n,MUTED)
+    }
+    v.box(x,bottom,SIDE,1,BASE)
+}

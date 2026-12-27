@@ -1,0 +1,234 @@
+namespace photobleed.formats
+
+const PNG_PIXEL_BYTES: u64 = 134217728
+
+// Only pass known raster formats to a codec. Never auto-load arbitrary plug-ins.
+pub extern service Codec {
+    fn affinity(pid: i32, size: u64, @ptr mut mask: [u8]) -> i32 = "sched_getaffinity"
+    fn adler32(seed: u32, data: [u8]) -> u32 = "libdeflate_adler32"
+    fn raw_compressor(format: i32, level: i32) -> u64 = "g_zlib_compressor_new"
+    fn convert(c: u64, src: u64, n: u64, dst: u64, cap: u64, flags: i32, mut used: u64, mut written: u64, err: u64) -> i32 = "g_converter_convert"
+    fn allocate(size: u64) -> u64 = "g_try_malloc"
+    fn bytes_view(data: [u8]) -> u64 = "g_bytes_new_static"
+    fn bytes_take(p: u64, n: u64) -> u64 = "g_bytes_new_take"
+    fn bytes_data(b: u64, mut size: u64) -> u64 = "g_bytes_get_data"
+    fn bytes_release(b: u64) = "g_bytes_unref"
+    fn spawn(name: std.ffi.CStr, entry: u64, arg: u64, error: u64) -> u64 = "g_thread_try_new"
+    fn join(thread: u64) -> u64 = "g_thread_join"
+    @c_symbol("photobleed_png_part")
+    fn png_worker() -> std.ffi.CFn<fn(u64) -> u64>
+    fn crc32(seed: u32, data: [u8]) -> u32 = "libdeflate_crc32"
+    fn decompressor() -> u64 = "libdeflate_alloc_decompressor"
+    fn free_decompressor(d: u64) = "libdeflate_free_decompressor"
+    fn inflate(d: u64, src: [u8], mut dst: [u8], mut used: u64, written: u64) -> i32 = "libdeflate_zlib_decompress_ex"
+    fn compressor(level: i32) -> u64 = "libdeflate_alloc_compressor"
+    fn free_compressor(c: u64) = "libdeflate_free_compressor"
+    fn bound(c: u64, n: u64) -> u64 = "libdeflate_zlib_compress_bound"
+    fn compress(c: u64, src: [u8], mut dst: [u8]) -> u64 = "libdeflate_zlib_compress"
+    fn loader(kind: std.ffi.CStr, err: u64) -> u64 = "gdk_pixbuf_loader_new_with_type"
+    fn write(loader: u64, data: [u8], err: u64) -> i32 = "gdk_pixbuf_loader_write"
+    fn close(loader: u64, err: u64) -> i32 = "gdk_pixbuf_loader_close"
+    fn pixbuf(loader: u64) -> u64 = "gdk_pixbuf_loader_get_pixbuf"
+    fn orient(p: u64) -> u64 = "gdk_pixbuf_apply_embedded_orientation"
+    fn has_alpha(p: u64) -> i32 = "gdk_pixbuf_get_has_alpha"
+    fn alpha(p: u64, substitute: i32, r: u8, g: u8, b: u8) -> u64 = "gdk_pixbuf_add_alpha"
+    fn width(p: u64) -> i32 = "gdk_pixbuf_get_width"
+    fn height(p: u64) -> i32 = "gdk_pixbuf_get_height"
+    fn stride(p: u64) -> i32 = "gdk_pixbuf_get_rowstride"
+    fn pixels(p: u64) -> u64 = "gdk_pixbuf_read_pixels"
+    fn wrap(@ptr src: [u8], space: i32, alpha: i32, bits: i32, w: i32, h: i32, stride: i32, callback: u64, userdata: u64) -> u64 = "gdk_pixbuf_new_from_data"
+    fn save(p: u64, mut data: u64, mut size: u64, kind: std.ffi.CStr, @ptr keys: [u64], @ptr values: [u64], err: u64) -> i32 = "gdk_pixbuf_save_to_bufferv"
+    fn release(p: u64) = "g_object_unref"
+    fn free(p: u64) = "g_free"
+    fn duplicate(@ptr src: [u8]) -> u64 = "g_strdup"
+    fn copy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn webp_info(data: [u8], mut w: i32, mut h: i32) -> i32 = "WebPGetInfo"
+    fn webp_decode(data: [u8], mut dst: [u8], stride: i32) -> u64 = "WebPDecodeRGBAInto"
+    fn webp_lossless(@ptr src: [u8], w: i32, h: i32, stride: i32, mut data: u64) -> u64 = "WebPEncodeLosslessRGBA"
+    fn webp_lossy(@ptr src: [u8], w: i32, h: i32, stride: i32, q: f32, mut data: u64) -> u64 = "WebPEncodeRGBA"
+    fn webp_free(p: u64) = "WebPFree"
+}
+
+pub bundle IO = { Codec, std.sys.Fs }
+
+fn be16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() * 256 + d[at + 1].to_u64()
+}
+
+// Bound allocations before decoding. Reject animated PNGs rather than editing
+// the poster frame as if it were the entire document.
+priv fn png_header(data: [u8], mut dropped: Vec<str>) needs { Codec } fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    if data.len() < 33 || !tag(data, 12, b"IHDR") { fail .Corrupt }
+    r.skip(16) ?? fail .Corrupt
+    let w = r.i32_be() ?? fail .Corrupt
+    let h = r.i32_be() ?? fail .Corrupt
+    check_size(w, h)?
+    if data[24] > 8 { dropped.push("16-bit PNG converted to 8 bits per channel") }
+    r.seek(8) ?? fail .Corrupt
+    while r.remaining() >= 12 {
+        let n = r.u32_be() ?? fail .Corrupt
+        let key = r.pos()
+        r.skip(n.to_u64() + 4) ?? fail .Corrupt
+        let crc = r.u32_be() ?? fail .Corrupt
+        if Codec.crc32(0, data[key..r.pos() - 4]) != crc { fail .Corrupt }
+        if tag(data, key, b"iCCP") { dropped.push("embedded PNG color profile") }
+        if tag(data, key, b"acTL") { fail .Unsupported("animated PNG") }
+        if tag(data, key, b"IEND") && n == 0 { return }
+    }
+    fail .Corrupt
+}
+
+priv fn jpeg_header(d: [u8], mut dropped: Vec<str>) fails { Error } {
+    let at = 2u64
+    while at + 3 < d.len() && d[at] == 255 {
+        while at < d.len() && d[at] == 255 { at += 1 }
+        if at + 3 > d.len() { fail .Corrupt }
+        let marker = d[at]
+        at += 1
+        let n = be16(d, at)
+        if n < 2 || n > d.len() - at { fail .Corrupt }
+        if marker == 226 && tag(d, at + 2, b"ICC_PROFILE") && dropped.len() == 0 { dropped.push("embedded JPEG color profile") }
+        if marker >= 192 && marker <= 195 {
+            if n < 8 { fail .Corrupt }
+            if d[at + 7] == 4 { dropped.push("CMYK JPEG converted to RGB") }
+            check_size(be16(d, at + 5).to_i32(), be16(d, at + 3).to_i32())?
+            if std.bytes.find(d, at + n, d.len(), b"\xff\xd9") == d.len() { fail .Corrupt }
+            return
+        }
+        at += n
+    }
+    fail .Corrupt
+}
+
+pub fn read_raster(data: [u8]) -> photobleed.engine.Image needs { Codec } fails { Error } {
+    let alpha = false
+    let dropped = Vec.new<str>()
+    read_pixels(data, mut alpha, mut dropped)?
+}
+
+fn read_pixels(data: [u8], mut alpha: bool, mut dropped: Vec<str>) -> photobleed.engine.Image needs { Codec } fails { Error } {
+    if tag(data, 0, b"RIFF") && tag(data, 8, b"WEBP") {
+        if tag(data, 12, b"VP8X") && data.len() > 20 && data[20] & 2 != 0 { fail .Unsupported("animated WebP") }
+        let w = 0i32
+        let h = 0i32
+        if Codec.webp_info(data, mut w, mut h) == 0 { fail .Corrupt }
+        check_size(w, h)?
+        let pix = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+        if Codec.webp_decode(data, mut pix.view_of_mut(), w * 4) == 0 { fail .Corrupt }
+        alpha = tag(data, 12, b"VP8X") && data.len() > 20 && data[20] & 16 != 0 ||
+            tag(data, 12, b"VP8L") && data.len() > 24 && data[24] & 16 != 0
+        return photobleed.engine.Image.from_rgba(w, h, move pix) ?? fail .Size
+    }
+    let png = tag(data, 0, b"\x89PNG\r\n\x1a\n")
+    if png {
+        png_header(data, mut dropped)?
+        if simple_png(data) {
+            alpha = data[25] == 6
+            return read_simple_png(data)?
+        }
+    } else if tag(data, 0, b"\xff\xd8") { jpeg_header(data, mut dropped)? } else { fail .Format }
+    let loader = if png { Codec.loader(c"png", 0) } else { Codec.loader(c"jpeg", 0) }
+    if loader == 0 { fail .Unsupported("missing system image decoder") }
+    defer Codec.release(loader)
+    let ok = Codec.write(loader, data, 0)
+    if Codec.close(loader, 0) == 0 || ok == 0 { fail .Corrupt }
+    let src = Codec.pixbuf(loader)
+    if src == 0 { fail .Corrupt }
+    alpha = Codec.has_alpha(src) != 0
+    let rotated = Codec.orient(src)
+    if rotated == 0 { fail .Corrupt }
+    defer Codec.release(rotated)
+    if alpha { return copy_rgba(rotated)? }
+    let p = Codec.alpha(rotated, 0, 0, 0, 0)
+    if p == 0 { fail .Size }
+    defer Codec.release(p)
+    copy_rgba(p)?
+}
+
+priv fn copy_rgba(p: u64) -> photobleed.engine.Image needs { Codec } fails { Error } {
+    let w = Codec.width(p)
+    let h = Codec.height(p)
+    check_size(w, h)?
+    let row = w.to_u64() * 4
+    let stride = Codec.stride(p)
+    let ptr = Codec.pixels(p)
+    if ptr == 0 || stride < w * 4 { fail .Corrupt }
+    let pix = Vec.filled(row * h.to_u64(), 0u8)
+    if stride == w * 4 {
+        let _ = Codec.copy(mut pix.view_of_mut(), ptr, row * h.to_u64())
+    } else {
+        for y in 0u64..h.to_u64() {
+            let _ = Codec.copy(mut pix.slice_mut(y * row, (y + 1) * row), ptr + y * stride.to_u64(), row)
+        }
+    }
+    photobleed.engine.Image.from_rgba(w, h, move pix) ?? fail .Size
+}
+
+priv fn copied(ptr: u64, n: u64) -> Vec<u8> needs { Codec } fails { Error } {
+    if ptr == 0 || n == 0 || n > BYTE_LIMIT { fail .Encode }
+    let out = Vec.filled(n, 0u8)
+    let _ = Codec.copy(mut out.view_of_mut(), ptr, n)
+    out
+}
+
+priv fn keep(_pixels: [u8]) {}
+
+priv fn pixbuf_encode(pixels: [u8], w: i32, h: i32, jpeg: bool, quality: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    // The pixbuf borrows the caller's bytes until the last unref.
+    defer keep(pixels)
+    let p = Codec.wrap(pixels, 0, if jpeg { 0 } else { 1 }, 8, w, h, if jpeg { 3 * w } else { 4 * w }, 0, 0)
+    if p == 0 { fail .Encode }
+    defer Codec.release(p)
+    let q = if quality == 0 { 90 } else { quality }
+    let digits = std.bytes.of_str("$q")
+    digits.push(0)
+    let key = Codec.duplicate(b"quality\x00")
+    let value = Codec.duplicate(digits)
+    defer Codec.free(key)
+    defer Codec.free(value)
+    let ptr = 0u64
+    let n = 0u64
+    let ok = if jpeg {
+        Codec.save(p, mut ptr, mut n, c"jpeg", [key, 0], [value, 0], 0)
+    } else {
+        Codec.save(p, mut ptr, mut n, c"png", [0u64], [0u64], 0)
+    }
+    defer Codec.free(ptr)
+    if ok == 0 { fail .Encode }
+    copied(ptr, n)?
+}
+
+fn matte(c: u8, a: u8) -> u8 {
+    (255 - ((255 - c.to_u32()) * a.to_u32() + 127) / 255).to_u8()
+}
+
+pub fn write_raster(move im: photobleed.engine.Image, ext: str, quality: i32) -> Vec<u8> needs { Codec } fails { Error } {
+    let w = im.width
+    let h = im.height
+    check_size(w, h)?
+    if im.pixels.len() != w.to_u64() * h.to_u64() * 4 || quality < 0 || quality > 100 { fail .Encode }
+    if ext == "webp" {
+        let ptr = 0u64
+        let n = if quality == 0 {
+            Codec.webp_lossless(im.pixels, w, h, w * 4, mut ptr)
+        } else {
+            Codec.webp_lossy(im.pixels, w, h, w * 4, quality.to_f32(), mut ptr)
+        }
+        defer Codec.webp_free(ptr)
+        return copied(ptr, n)?
+    }
+    // Bound the extra scanline and compression buffers to about 256 MiB.
+    // Keep the streaming system encoder available for larger documents.
+    if ext == "png" && im.pixels.len() <= PNG_PIXEL_BYTES { return encode_png(im.pixels, w, h)? }
+    let jpeg = ext == "jpg" || ext == "jpeg"
+    if jpeg {
+        let i = 0u64
+        while i < im.pixels.len() {
+            let a = im.pixels[i + 3]
+            for j in 0u64..3 { im.pixels[i / 4 * 3 + j] = matte(im.pixels[i + j], a) }
+            i += 4
+        }
+    } else if ext != "png" { fail .Format }
+    pixbuf_encode(im.pixels, w, h, jpeg, quality)?
+}

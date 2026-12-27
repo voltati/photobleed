@@ -1,0 +1,147 @@
+namespace photobleed
+
+fn discard(parent: u64, u: Ui, doc: engine.Document) -> bool needs { Dialogs } {
+    if !u.modified { return true }
+    let d = form(parent,"Unsaved changes")
+    defer Gtk.destroy(d)
+    label(d,"Discard changes to ${filename(u,doc)}?")
+    label(d,"Cancel to return to the document and save it.")
+    let _ = Dialog.button(d,"Cancel\0",-6)
+    let _ = Dialog.button(d,"Discard\0",-3)
+    Dialog.default_response(d,-6)
+    Gtk.show(d)
+    Dialog.run(d) == -3
+}
+
+fn base_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? "Untitled"
+    if std.path.extension_view(name) is .Some(ext) {
+        return name[0..name.len()-ext.len()-1].clone()
+    }
+    name
+}
+
+fn write_file(parent: u64, mut u: Ui, doc: engine.Document, command: str) needs { Desktop } {
+    let flat = command == "Export…"
+    let path = u.path.clone()
+    let choose = flat || !u.native || command != "Save" || formats.extension(path) != "pbleed"
+    if choose {
+        let title = if flat { "Export flat image • PNG, JPEG or WebP" } else { "Save layers • Pbleed, PSD, PCraft or ORA" }
+        let suffix = if flat { "png" } else { "pbleed" }
+        let .Some(choice) = choose_file(parent,title,"${base_name(path)}.$suffix") else { return }
+        path = choice.clone()
+        if formats.extension(path) == "" {
+            u.status = "Choose a filename with an extension such as .$suffix"
+            notice(parent,u.status)
+            return
+        }
+    }
+    let ext = formats.extension(path)
+    if flat && formats.editable(ext) {
+        u.status = "Use Save as for a layered document."
+        notice(parent,u.status)
+        return
+    }
+    if (!u.native || flat || ext != "pbleed") && same_path(path,u.path) {
+        u.status = "Choose a new filename to preserve the original."
+        notice(parent,u.status)
+        return
+    }
+    if choose && Dialog.exists("$path\0",16) != 0 {
+        if !flat && ext != "pbleed" {
+            u.status = "Save interchange copies under a new name. Existing PSD, ORA and PCraft files are protected."
+            notice(parent,u.status)
+            return
+        }
+        if !confirm(parent,"Replace the existing file at $path?","Replace") { return }
+    }
+    if flat || ext != "pbleed" {
+        let message = if flat {
+            "Export only the visible composite?\nLayers and metadata will be omitted."
+        } else {
+            "Save an interchange copy? Some properties or metadata\nmay be omitted. Keep a .pbleed project for editing."
+        }
+        if !confirm(parent,message,if flat { "Export" } else { "Save copy" }) { return }
+    }
+    try {
+        if flat {
+            formats.export_image(doc,path,0)?
+            u.status = "Exported $path"
+        } else {
+            formats.save(doc,path)?
+            if ext == "pbleed" {
+                u.path = path.clone()
+                u.modified = false
+                u.native = true
+                u.status = "Saved $path"
+            } else {
+                u.status = "Saved a copy at $path"
+            }
+        }
+    } catch { e => { u.status = formats.describe(e); notice(parent,u.status) } }
+}
+
+fn dimensions(parent: u64, name: str, width: i32, height: i32) -> Option<(i32,i32)> needs { Dialogs } {
+    let .Some(v) = numbers(parent,name,[field("Width in pixels",width,1,30000),field("Height in pixels",height,1,30000)]) else { return .None }
+    if v[0].to_u64()*v[1].to_u64() > 67108864 {
+        notice(parent,"Choose a size up to 67 megapixels.")
+        return .None
+    }
+    .Some((v[0],v[1]))
+}
+
+fn replacement(parent: u64, mut u: Ui, current: engine.Document, new: bool) -> Option<engine.Document> needs { Desktop } {
+    if !discard(parent,u,current) { return .None }
+    let path = ""
+    let native = false
+    let doc = if new {
+        let .Some((w,h)) = dimensions(parent,"New document",960,640) else { return .None }
+        fresh(w,h) ?? return .None
+    } else {
+        let .Some(file) = choose_file(parent,"Open image or project","") else { return .None }
+        path = file.clone()
+        try { import_document(parent,path,mut native)? } catch { e => { u.status = formats.describe(e); notice(parent,u.status); return .None } }
+    }
+    u.view.center(doc.width,doc.height,true)
+    u.path = path.clone()
+    u.native = native
+    u.modified = false
+    u.history = false
+    u.target_mask = false
+    u.scroll = 0
+    u.status = if new { "New document" } else { "Opened $path" }
+    .Some(move doc)
+}
+
+fn import_document(parent: u64, path: str, mut native: bool) -> engine.Document needs { Desktop } fails { formats.Error } {
+    let source = formats.open_with_warnings(path)?
+    native = source.native
+    if source.dropped.len() > 0 {
+        let d = form(parent,"Import details")
+        defer Gtk.destroy(d)
+        label(d,"Photobleed omitted these properties from the imported copy.")
+        for i in 0..std.num.min(source.dropped.len(),10) {
+            let item: view str = source.dropped[i]
+            let end = item.floor_char_boundary(std.num.min(item.len(),85))
+            label(d,item[0..end])
+        }
+        if source.dropped.len() > 10 { label(d,"And ${source.dropped.len()-10} more.") }
+        label(d,"Save to a new project to keep the original file.")
+        let _ = Dialog.button(d,"Continue\0",-3)
+        Dialog.default_response(d,-3)
+        Gtk.show(d)
+        let _ = Dialog.run(d)
+    }
+    move source.doc
+}
+
+fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    let source = std.sys.Fs.resolve(a) ?? return false
+    let dest = std.sys.Fs.resolve(b) ?? return false
+    if source == dest { return true }
+    let left = std.sys.Fs.stat(source) ?? return false
+    let right = std.sys.Fs.stat(dest) ?? return false
+    left.file_id().is_some() && left.file_id() == right.file_id()
+}

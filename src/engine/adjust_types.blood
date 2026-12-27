@@ -1,0 +1,138 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Ported to Blood from storytold/photocraft 0766dece: crates/doc/src/adjust.rs.
+// Adjustment and filter payloads. The numbers use the ranges Photoshop's dialogs show.
+namespace photobleed.engine
+
+/// Black and white points are 0 to 1, gamma 0.01 to 9.99.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LevelsChannel { pub in_black: f32, pub in_white: f32, pub gamma: f32, pub out_black: f32, pub out_white: f32 }
+
+/// 0 to 1 on both axes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CurvePoint { pub input: f32, pub output: f32 }
+
+/// A colour in float: encoded sRGB 0 to 1 unless a field says otherwise.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb { pub r: f32, pub g: f32, pub b: f32 }
+
+/// One output of the Channel Mixer, as fractions (1 is 100 %).
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixRow { pub red: f32, pub green: f32, pub blue: f32, pub constant: f32 }
+
+/// Ink changes in percent, -100 to 100.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InkShift { pub cyan: f32, pub magenta: f32, pub yellow: f32, pub black: f32 }
+
+/// Position and encoded sRGB colour, each 0 to 1.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradientStop { pub position: f32, pub color: Rgb }
+
+/// One of Hue/Saturation's colour ranges; hue in degrees, the other two in percent.
+/// `bounds` upstream: the degrees where the range starts to fade in, is on, starts to fade out and ends.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HueRange { pub hue: f32, pub saturation: f32, pub lightness: f32, pub fade_in: f32, pub on_from: f32, pub on_to: f32, pub fade_out: f32 }
+
+/// Field names and units are upstream's.
+@derive(std.Json)
+pub enum Adjust {
+    /// brightness -150..150, contrast -50..100 (both -100..100 when legacy)
+    BrightnessContrast { brightness: f32, contrast: f32, legacy: bool },
+    /// Red, green, blue first, then the master record.
+    Levels { master: LevelsChannel, red: LevelsChannel, green: LevelsChannel, blue: LevelsChannel },
+    /// Red, green, blue first, then the master; fewer than two points is the identity.
+    /// `pencil` joins the points with straight lines instead of a spline.
+    Curves { master: Vec<CurvePoint>, red: Vec<CurvePoint>, green: Vec<CurvePoint>, blue: Vec<CurvePoint>, pencil: bool },
+    /// exposure in stops, offset -0.5..0.5, gamma 0.01..9.99
+    Exposure { exposure: f32, offset: f32, gamma: f32 },
+    /// both -100..100
+    Vibrance { vibrance: f32, saturation: f32 },
+    /// hue -180..180 degrees, saturation and lightness -100..100. `ranges` is empty or holds
+    /// reds, yellows, greens, cyans, blues, magentas.
+    HueSaturation { hue: f32, saturation: f32, lightness: f32, colorize: bool, ranges: Vec<HueRange> },
+    /// `r` is cyan-red, `g` magenta-green, `b` yellow-blue, each -100..100.
+    ColorBalance { shadows: Rgb, midtones: Rgb, highlights: Rgb, preserve_luminosity: bool },
+    /// Percent for reds, yellows, greens, cyans, blues, magentas; tint is encoded sRGB 0..1.
+    BlackWhite { weights: Vec<f32>, tint: Option<Rgb> },
+    /// color is encoded sRGB 0..1, density 0..1
+    PhotoFilter { color: Rgb, density: f32, preserve_luminosity: bool },
+    /// Three rows: the red, green and blue outputs.
+    /// Monochrome uses the first row for every channel.
+    ChannelMixer { matrix: Vec<MixRow>, monochrome: bool },
+    /// `lut` holds size cubed RGB triplets, red fastest, 0..1.
+    ColorLookup { name: str, lut: Vec<f32>, size: u32, tetrahedral: bool, dither: bool },
+    Invert,
+    /// Image > Adjustments > Desaturate: the HSL lightness. Not an upstream adjustment layer.
+    Grayscale,
+    /// 2..255
+    Posterize { levels: u32 },
+    /// 0..1
+    Threshold { level: f32 },
+    /// Stops sorted by position; luminosity picks the colour.
+    GradientMap { stops: Vec<GradientStop>, reverse: bool, dither: bool },
+    /// Nine entries: reds, yellows, greens, cyans, blues, magentas,
+    /// whites, neutrals, blacks.
+    SelectiveColor { relative: bool, adjustments: Vec<InkShift> },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Filter {
+    /// radius is the standard deviation in pixels, 0.1..1000
+    GaussianBlur { radius: f32 },
+    BoxBlur { radius: i32 },
+    /// amount in percent, threshold 0..255
+    UnsharpMask { amount: f32, radius: f32, threshold: i32 },
+    Sharpen,
+    /// amount and reduce_noise in percent
+    SmartSharpen { amount: f32, radius: f32, reduce_noise: f32 },
+    HighPass { radius: f32 },
+    /// amount in percent of full scale
+    AddNoise { amount: f32, gaussian: bool, monochrome: bool, seed: u32 },
+    Median { radius: i32 },
+    Mosaic { cell: i32 },
+    FindEdges,
+    /// angle in degrees, height in pixels, amount in percent
+    Emboss { angle: f32, height: f32, amount: f32 },
+}
+
+pub fn LevelsChannel.identity() -> LevelsChannel {
+    LevelsChannel { in_black: 0.0, in_white: 1.0, gamma: 1.0, out_black: 0.0, out_white: 1.0 }
+}
+
+pub fn Adjust.name(a: Adjust) -> str {
+    match a {
+        .BrightnessContrast { .. } => "Brightness/Contrast",
+        .Levels { .. } => "Levels",
+        .Curves { .. } => "Curves",
+        .Exposure { .. } => "Exposure",
+        .Vibrance { .. } => "Vibrance",
+        .HueSaturation { .. } => "Hue/Saturation",
+        .ColorBalance { .. } => "Color Balance",
+        .BlackWhite { .. } => "Black & White",
+        .PhotoFilter { .. } => "Photo Filter",
+        .ChannelMixer { .. } => "Channel Mixer",
+        .ColorLookup { .. } => "Color Lookup",
+        .Invert => "Invert",
+        .Grayscale => "Desaturate",
+        .Posterize { .. } => "Posterize",
+        .Threshold { .. } => "Threshold",
+        .GradientMap { .. } => "Gradient Map",
+        .SelectiveColor { .. } => "Selective Color",
+    }
+}
+
+pub fn Filter.name(f: Filter) -> str {
+    match f {
+        .GaussianBlur { .. } => "Gaussian Blur",
+        .BoxBlur { .. } => "Box Blur",
+        .UnsharpMask { .. } => "Unsharp Mask",
+        .Sharpen => "Sharpen",
+        .SmartSharpen { .. } => "Smart Sharpen",
+        .HighPass { .. } => "High Pass",
+        .AddNoise { .. } => "Add Noise",
+        .Median { .. } => "Median",
+        .Mosaic { .. } => "Mosaic",
+        .FindEdges => "Find Edges",
+        .Emboss { .. } => "Emboss",
+    }
+}

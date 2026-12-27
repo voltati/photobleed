@@ -1,0 +1,239 @@
+namespace photobleed
+
+fn move_active(mut ed: engine.Editor, dx: i32, dy: i32) fails { engine.EditError } {
+    if ed.doc.selection.is_some() {
+        ed.move_selection_pixels(dx,dy)?
+    } else {
+        let id = ed.doc.active
+        ed.move_layer(id,dx,dy)?
+    }
+}
+
+fn placement(parent: u64, mut ed: engine.Editor, mut u: Ui) needs { Desktop } fails { engine.EditError } {
+    let .Some(path) = choose_file(parent,"Place image on a new layer","") else { return }
+    let native = false
+    let source = try { import_document(parent,path,mut native)? } catch { e => { u.status = formats.describe(e); notice(parent,u.status); return } }
+    let x = (ed.doc.width-source.width)/2
+    let y = (ed.doc.height-source.height)/2
+    let _ = ed.add_image_layer(base_name(path),move source.composite(),x,y)?
+}
+
+priv fn pixel_command(cmd: str) -> bool {
+    match cmd {
+        "Clear" | "Cut" | "Copy" | "Fill foreground" | "Fill background" |
+        "Nudge left" | "Nudge right" | "Nudge up" | "Nudge down" |
+        "Transform…" | "Flip layer horizontally" | "Flip layer vertically" => true
+        _ => {
+            // The adjustment section of Image, plus the destructive filters.
+            let items = commands(2)
+            for i in 7..items.len() { if cmd == items[i].0 { return true } }
+            for item in commands(6) { if cmd == item.0 { return true } }
+            false
+        }
+    }
+}
+
+fn Ui.mask_warning(mut u: Ui) {
+    u.status = "Use Brush or Eraser on a mask. Choose Mask > Paint pixels for this edit."
+}
+
+fn edit(parent: u64, mut ed: engine.Editor, mut u: Ui, cmd: str) needs { Desktop } fails { engine.EditError } {
+    let id = ed.doc.active
+    if u.target_mask && pixel_command(cmd) { u.mask_warning(); return }
+    let step = if u.shift { 10i32 } else { 1i32 }
+    match cmd {
+        "Undo" => ed.undo()?
+        "Redo" => ed.redo()?
+        "Place image…" => placement(parent,mut ed,mut u)?
+        "Cut" | "Copy" => {
+            let clip = if cmd == "Cut" { ed.cut_selection()? } else { ed.copy_selection()? }
+            copy_image(clip.image)
+            u.status = "Copied ${clip.image.width} × ${clip.image.height} pixels"
+        }
+        "Paste" => {
+            let im = paste_image() ?? { u.status = "No image on the clipboard"; return }
+            let x = (ed.doc.width-im.width)/2
+            let y = (ed.doc.height-im.height)/2
+            let _ = ed.paste("Pasted image",move engine.Clip { image: move im, x, y })?
+        }
+        "Clear" => ed.clear()?
+        "Fill foreground" => ed.fill(u.foreground,1.0,.Normal)?
+        "Fill background" => ed.fill(u.background,1.0,.Normal)?
+        "New layer" => {
+            let name = "Layer ${ed.doc.next_id-1}"
+            let _ = ed.add_layer(name)?
+        }
+        "New group…" => {
+            if prompt(parent,"Group name","Group") is .Some(name) { let _ = ed.add_group(name)? }
+        }
+        "Move into group…" => {
+            let names: Vec<str> = ["Top level"]
+            let ids: Vec<u64> = [0]
+            for l in ed.doc.layers {
+                if l.is_group() && !ed.doc.is_inside(l.id,id) {
+                    names.push(l.name.clone())
+                    ids.push(l.id)
+                }
+            }
+            if choose(parent,"Move into group",names,0) is .Some(i) { ed.set_parent(id,ids[i])? }
+        }
+        "Duplicate layer" => { let _ = ed.duplicate_layer(id)? }
+        "Delete layer" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            if !ed.doc.layers[i].is_group() || confirm(parent,"Delete this group and all its layers?","Delete") { ed.delete_layer(id)? }
+        }
+        "Rename layer…" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            if prompt(parent,"Layer name",ed.doc.layers[i].name) is .Some(name) { ed.rename_layer(id,name)? }
+        }
+        "Blend mode…" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            let group = ed.doc.layers[i].is_group()
+            let modes = [m for m in engine.blend_modes() if group || m != .PassThrough]
+            let names = [m.label() for m in modes]
+            let selected = 0i32
+            for n in 0..modes.len() { if modes[n] == ed.doc.layers[i].blend { selected = n.to_i32() } }
+            if choose(parent,"Layer blending",names,selected) is .Some(k) { ed.set_blend(id,modes[k])? }
+        }
+        "Opacity…" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            let value = (ed.doc.layers[i].opacity*100.0+0.5).to_i32()
+            if numbers(parent,"Layer opacity",[field("Opacity %",value,0,100)]) is .Some(n) { ed.set_opacity(id,n[0].to_f32()/100.0)? }
+        }
+        "Raise layer" | "Lower layer" => {
+            let dir: engine.StackMove = if cmd == "Raise layer" { .Raise } else { .Lower }
+            if !ed.arrange_layer(id,dir)? { u.status = "Already at the edge of this group or stack" }
+        }
+        "Toggle clipping" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            let on = !ed.doc.layers[i].clipped
+            ed.set_clipped(id,on)?
+        }
+        "Merge down" => ed.merge_down(id)?
+        "Merge visible" => ed.merge_visible()?
+        "Flatten" => ed.flatten()?
+        "Add mask" => { ed.add_mask(id)?; u.target_mask = true }
+        "Toggle mask" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            let on = !ed.doc.layers[i].mask_enabled
+            ed.set_mask_enabled(id,on)?
+        }
+        "Paint pixels" => u.target_mask = false
+        "Paint mask" => {
+            let i = ed.doc.index_of(id) ?? fail .NoLayer
+            if ed.doc.layers[i].mask.is_none() { u.status = "Add a mask first"; return }
+            u.target_mask = true
+            u.tool = .Brush
+        }
+        "Invert mask" => ed.invert_mask(id)?
+        "Apply mask" => ed.apply_mask(id)?
+        "Delete mask" => ed.delete_mask(id)?
+        "Select all" => ed.select_all()?
+        "Deselect" => ed.deselect()?
+        "Inverse" => ed.select_inverse()?
+        "Grow…" | "Shrink…" | "Feather…" => {
+            let .Some(n) = numbers(parent,cmd,[field("Radius in pixels",5,1,250)]) else { return }
+            if cmd == "Grow…" { ed.grow_selection(n[0])? }
+            else if cmd == "Shrink…" { ed.shrink_selection(n[0])? }
+            else { ed.feather_selection(n[0].to_f32())? }
+        }
+        "Nudge left" => move_active(mut ed,-step,0)?
+        "Nudge right" => move_active(mut ed,step,0)?
+        "Nudge up" => move_active(mut ed,0,-step)?
+        "Nudge down" => move_active(mut ed,0,step)?
+        _ => image_edit(parent,mut ed,cmd)?
+    }
+}
+
+fn Ui.selection_op(u: Ui) -> engine.SelectOp {
+    if u.alt && u.shift { .Intersect } else if u.alt { .Subtract } else if u.shift { .Add } else { .Replace }
+}
+
+fn Ui.brush(u: Ui) -> engine.Brush {
+    engine.Brush { size: u.size.to_f32(), hardness: u.hardness.to_f32()/100.0,
+        opacity: u.opacity.to_f32()/100.0, flow: u.flow.to_f32()/100.0, color: u.foreground,
+        erase: u.tool == .Eraser, target_mask: u.target_mask, ..engine.Brush.default() }
+}
+
+fn start_drag(parent: u64, mut ed: engine.Editor, mut u: Ui, button: u32) needs { Desktop } fails { engine.EditError } {
+    let at = u.view.point(u.x,u.y)
+    let x = at.x.floor().to_i32()
+    let y = at.y.floor().to_i32()
+    u.start = at
+    if u.space || u.tool == .Hand || button == 2 { u.drag = .Pan; return }
+    if u.tool == .Zoom {
+        u.view.magnify(u.x.to_f64(),u.y.to_f64(),if u.alt || button == 3 { 0.8 } else { 1.25 })
+        return
+    }
+    if !contains(ed.doc.rect(),x,y) { return }
+    if button == 3 || u.tool == .Picker || (u.alt && u.tool is .Brush | .Eraser) {
+        let c = ed.doc.composite_rect(engine.Rect.new(x,y,1,1)).get(0,0)
+        if c.a == 0 { u.status = "Transparent pixel"; return }
+        u.set_color(c)
+        u.status = "Sampled ${hex(c)}"
+        return
+    }
+    if u.target_mask && u.tool is .Move | .Bucket | .Gradient | .Line | .Box | .Ellipse {
+        u.mask_warning()
+        return
+    }
+    match u.tool {
+        .Brush | .Eraser => ed.begin_stroke(u.brush(),at.x,at.y,1.0)?
+        .Wand => { ed.select_wand(x,y,u.tolerance,true,u.selection_op())?; return }
+        .Bucket => { ed.bucket(x,y,u.foreground,u.tolerance,true)?; return }
+        .Type => {
+            let .Some(s) = prompt(parent,"Text for the new raster layer","") else { return }
+            let im = typeset(s,u.font,u.type_size,u.foreground)?
+            let _ = ed.add_image_layer(s,move im,x-u.type_size/2,y-u.type_size/2)?
+            u.tool = .Move
+            return
+        }
+        .Lasso => { u.trail.clear(); u.trail.push(at) }
+        _ => {}
+    }
+    u.drag = .Paint
+}
+
+fn motion(mut ed: engine.Editor, mut u: Ui, dx: i32, dy: i32) {
+    match u.drag {
+        .Pan => { u.view.x += dx.to_f64(); u.view.y += dy.to_f64(); u.view.fitted = false }
+        .Paint => {
+            let at = u.view.point(u.x,u.y)
+            if u.tool is .Brush | .Eraser { ed.stroke_to(at.x,at.y,1.0) }
+            else if u.tool == .Lasso { u.trail.push(at) }
+        }
+        .Tone | .Hue => { let hue = u.drag is .Hue; u.change_color(hue) }
+        _ => {}
+    }
+}
+
+fn finish_drag(mut ed: engine.Editor, mut u: Ui) fails { engine.EditError } {
+    let painting = u.drag is .Paint
+    u.drag = .None
+    if !painting { return }
+    let a = u.start
+    let b = u.endpoint()
+    let r = drag_rect(a,b).intersect(ed.doc.rect())
+    match u.tool {
+        .Brush | .Eraser => { ed.stroke_to(b.x,b.y,1.0); ed.end_stroke() }
+        .Crop => { if r.w > 1 && r.h > 1 { ed.crop(r)? } }
+        .Box | .Ellipse | .Line => {
+            let shape: engine.Shape = match u.tool {
+                .Box => .Rect(r)
+                .Ellipse => .Ellipse(r)
+                _ => .Line { x0: a.x, y0: a.y, x1: b.x, y1: b.y, width: u.size.to_f32() }
+            }
+            let edge = u.outline && u.tool != .Line
+            ed.shape(shape,engine.ShapeStyle { fill: if edge { .None } else { .Some(u.foreground) }, stroke: if edge { .Some(u.foreground) } else { .None }, stroke_width: u.size.to_f32() })?
+        }
+        .Marquee => ed.select_rect(r,u.selection_op())?
+        .Oval => ed.select_ellipse(r,u.selection_op())?
+        .Lasso => ed.select_polygon(u.trail,u.selection_op())?
+        .Move => move_active(mut ed,(b.x-a.x).round().to_i32(),(b.y-a.y).round().to_i32())?
+        .Gradient => ed.gradient(engine.Gradient {
+            kind: if u.radial { .Radial } else { .Linear }, x0: a.x, y0: a.y, x1: b.x, y1: b.y,
+            from: u.foreground, to: u.background, mode: .Normal, opacity: u.opacity.to_f32()/100.0
+        })?
+        _ => {}
+    }
+}

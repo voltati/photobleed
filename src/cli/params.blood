@@ -1,0 +1,96 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+namespace photobleed.cli
+
+@derive(Show)
+enum Problem { Usage(str), Invalid(str) }
+
+fn object(text: str) -> std.json.Value fails { Problem } {
+    let v = std.json.Value.parse(text) ?? fail .Usage("Expected valid JSON.")
+    if !v.is_object() { fail .Usage("Expected a JSON object.") }
+    v
+}
+
+fn has(p: std.json.Value, key: str) -> bool { p.get_view(key).is_some() }
+
+fn string(p: std.json.Value, key: str, fallback: str) -> str fails { Problem } {
+    let v = p.get_view(key) ?? return fallback.clone()
+    v.as_str() ?? fail .Invalid("Expected text for $key.")
+}
+
+fn boolean(p: std.json.Value, key: str, fallback: bool) -> bool fails { Problem } {
+    let v = p.get_view(key) ?? return fallback
+    v.as_bool() ?? fail .Invalid("Expected true or false for $key.")
+}
+
+fn scalar(v: std.json.Value, key: str, low: f32, high: f32) -> f32 fails { Problem } {
+    let n = (v.as_f64() ?? fail .Invalid("Expected a number for $key.")).to_f32()
+    if !(n >= low && n <= high) { fail .Invalid("$key must be between $low and $high.") }
+    n
+}
+
+fn number(p: std.json.Value, key: str, fallback: f32, low: f32, high: f32) -> f32 fails { Problem } {
+    let v = p.get_view(key) ?? return fallback
+    scalar(v, key, low, high)?
+}
+
+fn integer(p: std.json.Value, key: str, fallback: i32, low: i32, high: i32) -> i32 fails { Problem } {
+    let v = p.get_view(key) ?? return fallback
+    let n = v.as_i64() ?? fail .Invalid("Expected an integer for $key.")
+    if n < low.to_i64() || n > high.to_i64() { fail .Invalid("$key must be between $low and $high.") }
+    n.to_i32()
+}
+
+fn coord(p: std.json.Value, key: str) -> i32 fails { Problem } {
+    if !has(p, key) { fail .Invalid("Missing $key.") }
+    integer(p, key, 0, -1000000, 1000000)?
+}
+
+fn component(v: std.json.Value, i: u64, low: f32, high: f32) -> f32 fails { Problem } {
+    scalar(v.at_view(i) ?? fail .Invalid("Missing array entry $i."), "array entry", low, high)?
+}
+
+fn rgba(s: str) -> photobleed.engine.Rgba fails { Problem } {
+    match s {
+        "transparent" => return photobleed.engine.Rgba.clear()
+        "white" | "background" => return photobleed.engine.Rgba.white()
+        "black" | "foreground" => return photobleed.engine.Rgba.black()
+        "gray" => return photobleed.engine.Rgba { r: 128, g: 128, b: 128, a: 255 }
+        _ => {}
+    }
+    let hex = std.text.strip_prefix(s, "#") ?? fail .Invalid("Expected a color such as #ff0088.")
+    if hex.len() != 6 && hex.len() != 8 { fail .Invalid("Expected #RRGGBB or #RRGGBBAA.") }
+    let n = std.num.parse_u64_radix(hex, 16) ?? fail .Invalid("Invalid hex color.")
+    let bits = if hex.len() == 6 { n * 256 + 255 } else { n }
+    photobleed.engine.Rgba { r: (bits >> 24).to_u8(), g: (bits >> 16).to_u8(), b: (bits >> 8).to_u8(), a: bits.to_u8() }
+}
+
+fn color(p: std.json.Value, key: str, fallback: str) -> photobleed.engine.Rgba fails { Problem } {
+    let v = p.get_view(key) ?? return rgba(fallback)?
+    if v.is_array() && (v.len() == 3 || v.len() == 4) {
+        let c = [255u8, 255u8, 255u8, 255u8]
+        for i in 0..v.len() { c[i] = (component(v, i, 0.0, 1.0)? * 255.0 + 0.5).to_u8() }
+        return photobleed.engine.Rgba { r: c[0], g: c[1], b: c[2], a: c[3] }
+    }
+    rgba(v.as_str() ?? fail .Invalid("Invalid color for $key."))?
+}
+
+fn blend(p: std.json.Value, key: str) -> photobleed.engine.BlendMode fails { Problem } {
+    let mode = string(p, key, "normal")?
+    photobleed.engine.BlendMode.from_slug(mode) ?? fail .Invalid("Unknown blend mode $mode.")
+}
+
+fn new_document(p: std.json.Value) -> photobleed.engine.Document fails { Problem } {
+    let w = integer(p, "width", 1920, 1, 30000)?
+    let h = integer(p, "height", 1080, 1, 30000)?
+    if std.text.ascii_lower_str(string(p, "mode", "rgb")?) != "rgb" || integer(p, "depth", 8, 8, 8)? != 8 {
+        fail .Invalid("Only RGB with 8 bits per channel is supported.")
+    }
+    if !photobleed.engine.valid_size(w, h) { fail .Invalid("Canvas exceeds the editing limit.") }
+    let bg = string(p, "background", "white")?
+    let c = if bg == "backgroundColor" { color(p, "backgroundColor", "white")? } else { rgba(bg)? }
+    let doc = photobleed.engine.Document.new_canvas(w, h, c) ?? fail .Invalid("Invalid image dimensions.")
+    doc.name = string(p, "name", "Untitled")?
+    doc.dpi = number(p, "resolution", 72.0, 1.0, 30000.0)?
+    doc
+}

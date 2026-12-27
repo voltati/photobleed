@@ -1,0 +1,378 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft crates/io/src/psd_import.rs and psd_gate.rs
+namespace photobleed.formats
+
+// Each variable-length section receives its own bounded reader. A damaged
+// channel or tag cannot consume the next one.
+fn block(mut r: std.bytes.Reader) -> [u8] fails { Error } {
+    let n = r.u32_be() ?? fail .Corrupt
+    r.take(n.to_u64()) ?? fail .Corrupt
+}
+
+priv struct Channel { id: i32, size: u64 }
+priv struct Record {
+    layer: photobleed.engine.Layer
+    bounds: photobleed.engine.Rect
+    channels: Vec<Channel>
+    mask: Option<photobleed.engine.Rect> = .None
+    outside: u8 = 255
+    inverse: bool = false
+    // No transparency and no mask channel. That is how a Background is stored.
+    opaque: bool = false
+    // Locks on a part of the layer: 1 transparency, 2 pixels, 4 position, 8 and 16 artboard.
+    locks: u32 = 0
+}
+
+// Names, once, something the document cannot keep.
+priv fn psd_note(mut dropped: Vec<str>, what: str) {
+    if !dropped.contains(what) { dropped.push(what.clone()) }
+}
+
+priv fn rect(mut r: std.bytes.Reader) -> photobleed.engine.Rect fails { Error } {
+    let y = r.i32_be() ?? fail .Corrupt
+    let x = r.i32_be() ?? fail .Corrupt
+    let bottom = r.i32_be() ?? fail .Corrupt
+    let right = r.i32_be() ?? fail .Corrupt
+    for v in [x, y, bottom, right] {
+        if v < -10100000 || v > 10100000 { fail .Size }
+    }
+    if bottom < y || right < x { fail .Corrupt }
+    if bottom > y && right > x { check_size(right - x, bottom - y)? }
+    photobleed.engine.Rect.new(x, y, right - x, bottom - y)
+}
+
+// Advanced Blending blocks hold one byte. A missing one means the default.
+priv fn plain_flag(payload: [u8], default: bool) fails { Error } {
+    if payload.len() > 0 && (payload[0] != 0) != default { fail .Unsupported("PSD advanced blending. Open a rasterized copy instead.") }
+}
+
+priv fn attributes(mut rec: Record, bytes: [u8], mut dropped: Vec<str>) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let mask = block(mut r)?
+    if mask.len() > 0 {
+        if mask.len() != 20 { fail .Unsupported("advanced PSD layer mask") }
+        let m = std.bytes.Reader.new(mask)
+        rec.mask = .Some(rect(mut m)?)
+        rec.outside = m.u8() ?? fail .Corrupt
+        let flags = m.u8() ?? fail .Corrupt
+        if flags & 249 != 0 { fail .Unsupported("relative or parameterized PSD mask") }
+        rec.layer.mask_enabled = flags & 2 == 0
+        rec.inverse = flags & 4 != 0
+    }
+    let ranges = block(mut r)?
+    let i = 0u64
+    while i < ranges.len() {
+        if !tag(ranges, i, b"\x00\x00\xff\xff") { fail .Unsupported("PSD Blend If") }
+        i += 4
+    }
+    let n = (r.u8() ?? fail .Corrupt).to_u64()
+    let name = r.take(n) ?? fail .Corrupt
+    rec.layer.name = std.text.from_utf8_lossy(name)
+    r.skip((3 - n % 4) % 4) ?? fail .Corrupt
+    while r.remaining() > 0 {
+        if r.remaining() <= 3 {
+            while r.remaining() > 0 { if r.u8() != .Some(0) { fail .Corrupt } }
+            break
+        }
+        if r.u32_be() != .Some(0x3842494d) { fail .Corrupt }
+        let key = std.bytes.to_str(r.take(4) ?? fail .Corrupt) ?? fail .Corrupt
+        let payload = block(mut r)?
+        if payload.len() % 2 != 0 { r.skip(1) ?? fail .Corrupt }
+        let v = std.bytes.Reader.new(payload)
+        match key {
+            "luni" => {
+                let count = v.u32_be() ?? fail .Corrupt
+                if count > 65535 { fail .Size }
+                let units = Vec.new<u16>()
+                for _ in 0..count.to_u64() { units.push(v.u16_be() ?? fail .Corrupt) }
+                rec.layer.name = std.utf16.utf16_to_utf8_strict(units) ?? fail .Corrupt
+            }
+            "iOpa" => rec.layer.fill = (v.u8() ?? fail .Corrupt).to_f32() / 255.0
+            "lspf" => {
+                // Bit 31 locks everything. The low bits lock transparency, pixels, position and artboard nesting.
+                let locks = v.u32_be() ?? fail .Corrupt
+                rec.layer.locked = locks & 0x80000000 != 0
+                rec.locks = rec.locks | locks & 0x1f
+            }
+            "knko" | "infx" | "lmgm" | "vmgm" => plain_flag(payload, false)?
+            "clbl" | "tsly" => plain_flag(payload, true)?
+            "brst" => if payload.len() >= 4 { fail .Unsupported("a PSD layer that leaves out colour channels") }
+            "lclr" => if (v.u16_be() ?? fail .Corrupt) != 0 { psd_note(mut dropped, "layer label colours") }
+            "shmd" => if payload.len() > 4 {
+                psd_note(mut dropped, if holds(payload, b"layerXMP") { "XMP metadata of layers" } else { "Photoshop-only data" })
+            }
+            "lyid" | "lyvr" | "lnsr" | "fxrp" => {}
+            _ => fail .Unsupported("PSD layer block $key. Open a rasterized copy instead.")
+        }
+    }
+}
+
+priv fn holds(data: [u8], word: [u8]) -> bool {
+    for i in 0..data.len() { if tag(data, i, word) { return true } }
+    false
+}
+
+priv fn read_record(mut r: std.bytes.Reader, mut dropped: Vec<str>) -> Record fails { Error } {
+    let bounds = rect(mut r)?
+    let n = r.u16_be() ?? fail .Corrupt
+    if n > 5 { fail .Unsupported("extra PSD channels") }
+    let channels = Vec.new<Channel>()
+    let present = 0u32
+    for _ in 0..n.to_u64() {
+        let id = (r.i16_be() ?? fail .Corrupt).to_i32()
+        if id < -2 || id > 2 { fail .Unsupported("extra PSD channels") }
+        let bit = 1u32 << (id + 2).to_u32()
+        if present & bit != 0 { fail .Corrupt }
+        present = present | bit
+        let size = (r.u32_be() ?? fail .Corrupt).to_u64()
+        channels.push(Channel { id, size })
+    }
+    if present & 28 != 28 && !bounds.is_empty() { fail .Corrupt }
+    if r.u32_be() != .Some(0x3842494d) { fail .Corrupt }
+    let key = std.bytes.to_str(r.take(4) ?? fail .Corrupt) ?? fail .Corrupt
+    let layer = photobleed.engine.Layer.pixel("", move photobleed.engine.Image.new(0, 0), bounds.x, bounds.y)
+    layer.blend = photobleed.engine.BlendMode.from_psd_key(key) ?? fail .Unsupported("PSD blend mode $key")
+    layer.opacity = (r.u8() ?? fail .Corrupt).to_f32() / 255.0
+    layer.clipped = (r.u8() ?? fail .Corrupt) != 0
+    let flags = r.u8() ?? fail .Corrupt
+    layer.visible = flags & 2 == 0
+    r.skip(1) ?? fail .Corrupt
+    let rec = Record { layer: move layer, bounds, channels: move channels, opaque: n > 0 && present & 3 == 0, locks: (flags & 1).to_u32() }
+    attributes(mut rec, block(mut r)?, mut dropped)?
+    if rec.mask.is_some() != (present & 1 != 0) { fail .Unsupported("incomplete PSD mask") }
+    rec
+}
+
+priv fn read_layer(move rec: Record, mut r: std.bytes.Reader, w: i32, h: i32, mut budget: u64) -> photobleed.engine.Layer fails { Error } {
+    let b = rec.bounds
+    let size = b.w.to_u64() * b.h.to_u64() * 4 + 4
+    if size > budget { fail .Size }
+    budget -= size
+    let im = photobleed.engine.Image.filled(b.w, b.h, photobleed.engine.Rgba.black())
+    for c in rec.channels {
+        let src = r.take(c.size) ?? fail .Corrupt
+        if c.id == -2 {
+            let m = rec.mask ?? fail .Corrupt
+            let area = m.w.to_u64() * m.h.to_u64()
+            let bytes = w.to_u64() * h.to_u64() + area
+            if bytes > budget { fail .Size }
+            budget -= bytes
+            let outside = if rec.inverse { 255 - rec.outside } else { rec.outside }
+            let mask = photobleed.engine.Mask.filled(w, h, outside)
+            if !m.is_empty() {
+                let plane = Vec.filled(area, 0u8)
+                read_planes(src, mut plane, m.w, m.h, 0, 1, true)?
+                if rec.inverse { for i in 0..area { plane[i] = 255 - plane[i] } }
+                for y in 0..m.h {
+                    for x in 0..m.w { mask.set(m.x + x, m.y + y, plane[(y * m.w + x).to_u64()]) }
+                }
+                let far = photobleed.pcraft.stray(plane, m, w, h, outside)
+                if !far.is_empty() {
+                    let size = far.w.to_u64() * far.h.to_u64()
+                    if size > budget { fail .Size }
+                    budget -= size
+                    let part = photobleed.engine.MaskPart { rect: far, data: Vec.filled(size, outside) }
+                    photobleed.pcraft.keep_stray(mut part, plane, m, w, h)
+                    mask.beyond = .Some(move part)
+                }
+            }
+            rec.layer.mask = .Some(move mask)
+        } else if !b.is_empty() {
+            let channel = if c.id == -1 { 3u64 } else { c.id.to_u64() }
+            read_planes(src, mut im.pixels, b.w, b.h, channel, 1, false)?
+        }
+    }
+    rec.layer.image = if b.is_empty() { photobleed.engine.Image.new(0, 0) } else { move im }
+    move rec.layer
+}
+
+// What the layer and mask section says about the merged picture.
+priv struct Section { has_layer_info: bool = false, transparency: bool = false }
+
+// Blocks after the layers. The listed ones do not change how pixel layers look. Others are refused.
+priv fn global_blocks(data: [u8], mut found: Section, mut dropped: Vec<str>) fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    while r.remaining() > 0 {
+        let sig = r.u32_be() ?? fail .Corrupt
+        if sig != 0x3842494d && sig != 0x38423634 { fail .Corrupt }
+        let key = std.bytes.to_str(r.take(4) ?? fail .Corrupt) ?? fail .Corrupt
+        let payload = block(mut r)?
+        // Writers disagree on padding, so skip zeros up to the next signature.
+        for _ in 0..3 {
+            if r.remaining() == 0 || data[r.pos()] != 0 { break }
+            r.skip(1) ?? fail .Corrupt
+        }
+        match key {
+            "Mtrn" | "MTrn" | "Mt16" | "Mt32" => found.transparency = true
+            "Patt" | "Pat2" | "Pat3" => if payload.len() > 0 { psd_note(mut dropped, "patterns") }
+            "Anno" => if payload.len() > 0 { psd_note(mut dropped, "notes") }
+            "FMsk" | "FXid" | "FEid" | "Txt2" | "lnkD" | "lnk2" | "lnk3" | "lnkE" => if payload.len() > 0 { psd_note(mut dropped, "Photoshop-only data") }
+            // Display colour of the mask overlay, and a record of the program that drew the merged picture.
+            "LMsk" | "cinf" => {}
+            _ => fail .Unsupported("PSD document block $key. Open a rasterized copy instead.")
+        }
+    }
+}
+
+priv fn read_layers(mut doc: photobleed.engine.Document, data: [u8], mut dropped: Vec<str>) -> Section fails { Error } {
+    let found = Section {}
+    if data.len() == 0 { return found }
+    let section = std.bytes.Reader.new(data)
+    let info = block(mut section)?
+    if section.remaining() > 0 { let _ = block(mut section)? }
+    global_blocks(data[section.pos()..], mut found, mut dropped)?
+    if info.len() == 0 { return found }
+    found.has_layer_info = true
+    let r = std.bytes.Reader.new(info)
+    let signed = (r.i16_be() ?? fail .Corrupt).to_i32()
+    if signed < 0 { found.transparency = true }
+    let count = if signed < 0 { -signed } else { signed }
+    if count > 4096 { fail .Size }
+    let records = Vec.new<Record>()
+    for _ in 0..count { records.push(move read_record(mut r, mut dropped)?) }
+    let budget = BYTE_LIMIT
+    while records.len() > 0 {
+        let rec = records.remove(0) ?? fail .Corrupt
+        // A Background is the bottom layer without a transparency channel, or with transparency and position locked.
+        let background = doc.layers.len() == 0 && !rec.layer.clipped && (rec.opaque || rec.locks & 5 == 5)
+        rec.layer.background = background
+        let partial = if background { rec.locks & 26 } else { rec.locks }
+        if partial != 0 && !rec.layer.locked { psd_note(mut dropped, "locks on only part of a layer") }
+        let layer = read_layer(move rec, mut r, doc.width, doc.height, mut budget)?
+        doc.push_layer(move layer)
+    }
+    if r.remaining() > 3 { fail .Corrupt }
+    found
+}
+
+// Facts from the image resources that the rest of the file is read with.
+priv struct Resources {
+    active: Option<u64> = .None
+    // Names of the channels after the colour channels. Unicode names win over the Pascal ones.
+    unicode: Option<Vec<str>> = .None
+    pascal: Vec<str>
+    spot: bool = false
+}
+
+priv fn channel_names(data: [u8], wide: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let r = std.bytes.Reader.new(data)
+    while r.remaining() > 0 {
+        let name: str = ""
+        if wide {
+            let n = (r.u32_be() ?? return out).to_u64()
+            let units = Vec.new<u16>()
+            let raw = std.bytes.Reader.new(r.take(n * 2) ?? return out)
+            for _ in 0..n { units.push(raw.u16_be() ?? return out) }
+            while units.len() > 0 && units[units.len() - 1] == 0 { units.truncate(units.len() - 1) }
+            name = std.utf16.utf16_to_utf8_strict(units) ?? "?"
+        } else {
+            let n = (r.u8() ?? return out).to_u64()
+            name = std.text.from_utf8_lossy(r.take(n) ?? return out)
+        }
+        out.push(move name)
+    }
+    out
+}
+
+// True when a DisplayInfo record marks a spot colour. Records start at `at`.
+priv fn marks_spot(data: [u8], at: u64, size: u64) -> bool {
+    let i = at
+    while i + size <= data.len() {
+        if data[i + 12] == 2 { return true }
+        i += size
+    }
+    false
+}
+
+priv fn resources(mut doc: photobleed.engine.Document, bytes: [u8], mut dropped: Vec<str>) -> Resources fails { Error } {
+    let out = Resources { pascal: [] }
+    let r = std.bytes.Reader.new(bytes)
+    while r.remaining() > 0 {
+        if r.u32_be() != .Some(0x3842494d) { fail .Corrupt }
+        let id = r.u16_be() ?? fail .Corrupt
+        let n = (r.u8() ?? fail .Corrupt).to_u64()
+        r.skip(n + (n + 1) % 2) ?? fail .Corrupt
+        let payload = block(mut r)?
+        if payload.len() % 2 != 0 { r.skip(1) ?? fail .Corrupt }
+        if payload.len() == 0 { continue }
+        match id {
+            1005 => if payload.len() == 16 {
+                let dpi = be16(payload, 0).to_f32() + be16(payload, 2).to_f32() / 65536.0
+                if dpi >= 1.0 && dpi <= 30000.0 { doc.dpi = dpi }
+            }
+            1024 => if payload.len() == 2 { out.active = .Some(be16(payload, 0)) }
+            1006 => out.pascal = channel_names(payload, false)
+            1045 => out.unicode = .Some(move channel_names(payload, true))
+            1007 => if marks_spot(payload, 0, 14) { out.spot = true }
+            1077 => if marks_spot(payload, 4, 13) { out.spot = true }
+            // Rebuilt or unused: layer groups and selection, thumbnails, quick mask state, global light, version, channel ids.
+            1022 | 1026 | 1033 | 1036 | 1037 | 1049 | 1053 | 1057 | 1069 | 1072 => {}
+            // The number of guides follows the version and the grid.
+            1032 => if payload.len() >= 16 && be16(payload, 12) + be16(payload, 14) > 0 { psd_note(mut dropped, "guides") }
+            1039 => psd_note(mut dropped, "the colour profile")
+            1058 | 1059 => psd_note(mut dropped, "EXIF metadata")
+            1060 => psd_note(mut dropped, "XMP metadata")
+            1025 | 2999 => psd_note(mut dropped, "paths")
+            _ => psd_note(mut dropped, if id >= 2000 && id <= 2998 { "paths" } else { "Photoshop-only data" })
+        }
+    }
+    out
+}
+
+// The colour before it was laid on white. `m` is the stored value.
+priv fn unmatte(m: u8, a: u8) -> u8 {
+    if a == 0 { return 0 }
+    let ink = ((255 - m.to_u32()) * 255 + a.to_u32() / 2) / a.to_u32()
+    if ink > 255 { 0 } else { (255 - ink).to_u8() }
+}
+
+fn decode_psd(data: [u8]) -> photobleed.engine.Document fails { Error } {
+    let dropped = Vec.new<str>()
+    decode_psd_with_warnings(data, mut dropped)?
+}
+
+/// Like `decode_psd`, and appends to `dropped` what a save from Photobleed would lose, each named once.
+fn decode_psd_with_warnings(data: [u8], mut dropped: Vec<str>) -> photobleed.engine.Document fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    if r.u32_be() != .Some(0x38425053) { fail .Corrupt }
+    if r.u16_be() != .Some(1) { fail .Unsupported("PSB or unknown PSD version") }
+    r.skip(6) ?? fail .Corrupt
+    let count = (r.u16_be() ?? fail .Corrupt).to_u64()
+    let h = r.i32_be() ?? fail .Corrupt
+    let w = r.i32_be() ?? fail .Corrupt
+    check_size(w, h)?
+    if r.u16_be() != .Some(8) || r.u16_be() != .Some(3) || count < 3 || count > 4 {
+        fail .Unsupported("only 8-bit RGB PSD with optional transparency is supported")
+    }
+    let _ = block(mut r)?
+    let doc = photobleed.engine.Document.new(w, h) ?? fail .Size
+    let known = resources(mut doc, block(mut r)?, mut dropped)?
+    let section = read_layers(mut doc, block(mut r)?, mut dropped)?
+    // Without layer records only the channel names tell a saved alpha channel from transparency.
+    // Writers of plain RGBA files name nothing.
+    let names = known.unicode ?? known.pascal
+    let transparency = section.transparency || !section.has_layer_info && (names.len() != 1 || names[0] == "Transparency")
+    if count == 4 && !transparency {
+        if known.spot { fail .Unsupported("a PSD spot colour channel") }
+        psd_note(mut dropped, "saved alpha channels")
+    }
+    let merged = photobleed.engine.Image.filled(w, h, photobleed.engine.Rgba.black())
+    read_planes(data[r.pos()..], mut merged.pixels, w, h, 0, count, false)?
+    if doc.layers.len() == 0 {
+        if count == 4 {
+            let i = 0u64
+            while i < merged.pixels.len() {
+                let a = merged.pixels[i + 3]
+                if !transparency { merged.pixels[i + 3] = 255 }
+                else if a != 255 { for c in 0u64..3 { merged.pixels[i + c] = unmatte(merged.pixels[i + c], a) } }
+                i += 4
+            }
+        }
+        doc.add_image("Background", move merged, 0, 0)
+        doc.layers[0].background = count == 3 || !transparency
+    }
+    if known.active is .Some(i) && i < doc.layers.len() { doc.active = doc.layers[i].id }
+    doc
+}

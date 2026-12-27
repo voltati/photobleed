@@ -1,0 +1,22 @@
+namespace photobleed.formats
+
+test "PSD ZIP and ZIP prediction reset at each row and plane" {
+    let dst = Vec.filled(16, 255u8)
+    let raw = [252u8, 4, 33, 99, 2, 1, 21, 21, 60, 3, 73, 72]
+    let delta = [252u8, 8, 33, 66, 2, 255, 21, 0, 60, 199, 73, 255]
+    for codec in [2u16, 3u16] {
+        let data = Vec.new<u8>()
+        data.push_u16_be(codec)
+        if codec == 2 { data.push_bytes(std.compress.deflate.deflate_zlib(raw)) }
+        else { data.push_bytes(std.compress.deflate.deflate_zlib(delta)) }
+        read_planes(data, mut dst, 2, 2, 0, 3, false)?
+        for i in 0u64..4 {
+            assert dst[i * 4] == raw[i] && dst[i * 4 + 1] == raw[i + 4]
+            assert dst[i * 4 + 2] == raw[i + 8] && dst[i * 4 + 3] == 255
+        }
+        assert (try read_planes(data, mut dst, 2, 2, 0, 1, false)).is_err()
+        let last = data.len() - 1
+        data[last] = data[last] ^ 1
+        assert (try read_planes(data, mut dst, 2, 2, 0, 3, false)).is_err()
+    }
+}

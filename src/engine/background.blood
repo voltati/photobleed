@@ -1,0 +1,45 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// PhotoCraft 0766dece, crates/doc/src/lib.rs and crates/engine-core/src/cmd/extra_cmds.rs.
+namespace photobleed.engine
+
+/// File > New. Only an opaque canvas starts with position and transparency locked.
+pub fn Document.new_canvas(w: i32, h: i32, color: Rgba) -> Document fails { EditError } {
+    let d = Document.new(w, h)?
+    if color.a == 0 {
+        d.push_layer(move Layer.pixel("Layer 1", move Image.new(0, 0), 0, 0))
+    } else {
+        let l = Layer.pixel("Background", move Image.filled(w, h, color), 0, 0)
+        l.background = color.a == 255
+        d.push_layer(move l)
+    }
+    d
+}
+
+/// A name such as "Background" or "Hintergrund" conveys no lock on its own.
+pub fn Document.is_background(d: Document, id: u64) -> bool {
+    if id == 0 || d.layers.is_empty() { return false }
+    let base: view Layer = d.layers[0]
+    base.id == id && base.background && base.parent == 0 && !base.clipped && base.is_pixel()
+}
+
+/// Call inside the same history entry as the edit that needs transparency.
+fn Document.background_to_layer(mut d: Document, id: u64) {
+    if d.is_background(id) {
+        d.layers[0].background = false
+        d.layers[0].name = "Layer 0"
+    }
+}
+
+/// A Background follows the canvas edges. Copy the intersection in whole
+/// scanlines and use the background swatch for newly exposed pixels.
+fn background_frame(l: Layer, frame: Rect, paper: Rgba) -> Image {
+    let out = Image.filled(frame.w, frame.h, paper)
+    let part = l.bounds().intersect(frame)
+    for row in 0..part.h {
+        let from = ((part.y - l.y + row).to_u64() * l.image.width.to_u64() + (part.x - l.x).to_u64()) * 4
+        let at = ((part.y - frame.y + row).to_u64() * frame.w.to_u64() + (part.x - frame.x).to_u64()) * 4
+        copy_bytes(mut out.pixels, at, l.image.pixels, from, part.w.to_u64() * 4)
+    }
+    out
+}
