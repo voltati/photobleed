@@ -233,6 +233,69 @@ def summarize(rounds):
     return summary
 
 
+def history(clients, roots, source, rounds, warmups):
+    """Measure consecutive RPC round trips and the first write to a copy."""
+    from PIL import ImageOps
+
+    expected = ImageOps.invert(pixels(source).convert("RGB")).convert("RGBA").tobytes()
+
+    def verify(name, request):
+        out = roots[name] / "result.png"
+        out.unlink(missing_ok=True)
+        request("doc.save", path=out.name)
+        require(pixels(out).tobytes() == expected, f"{name} produced incorrect pixels")
+
+    def execute(request, command, **params):
+        return request("engine.execute", command=command, params=params, wait=True)[0]
+
+    results = {name: {"duplicate_edit_ms": []} for name in PROGRAMS}
+    for i in range(-warmups, rounds):
+        for name in PROGRAMS[::-1] if i % 2 else PROGRAMS:
+            request = clients[name]
+            request("doc.open", path=source.name)
+            duplicate = execute(request, "layer.duplicate", name="Copy")
+            edit = execute(request, "image.adjustments.invert")
+            if i >= 0:
+                results[name]["duplicate_edit_ms"].append({
+                    "duplicate": duplicate, "invert": edit, "total": duplicate + edit,
+                })
+            layers = request("doc.inspect")[1]["layers"]
+            require((len(layers) if isinstance(layers, list) else layers) == 2, layers)
+            verify(name, request)
+            request("doc.close")
+
+    # Alternate blocks to keep each issuer and server active for 100 cycles.
+    samples = {name: {"undo": [], "redo": [], "inspect": []} for name in PROGRAMS}
+    for request in clients.values():
+        request("doc.open", path=source.name)
+        execute(request, "image.adjustments.invert")
+    for block in range(-warmups, 20):
+        for name in PROGRAMS[::-1] if block % 2 else PROGRAMS:
+            request = clients[name]
+            for _ in range(100):
+                undo = execute(request, "edit.undo")
+                redo = execute(request, "edit.redo")
+                inspect = request("doc.inspect")[0]
+                if block >= 0:
+                    samples[name]["undo"].append(1000 * undo)
+                    samples[name]["redo"].append(1000 * redo)
+                    samples[name]["inspect"].append(1000 * inspect)
+    for name, request in clients.items():
+        verify(name, request)
+        request("doc.close")
+        results[name]["warm_us"] = {}
+        for op, times in samples[name].items():
+            quantiles = statistics.quantiles(times, n=10, method="inclusive")
+            results[name]["warm_us"][op] = {
+                "count": len(times), "min": min(times), "p10": quantiles[0],
+                "median": statistics.median(times), "p90": quantiles[8], "max": max(times),
+            }
+        print(name, "warm microseconds", results[name]["warm_us"])
+        print(name, "duplicate and invert ms",
+              statistics.median(r["total"] for r in results[name]["duplicate_edit_ms"]))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--photocraft", type=Path, required=True, help="Local PhotoCraft CLI 0.24.6")
@@ -241,12 +304,14 @@ def main():
     parser.add_argument("--input", type=Path, help="Use this PNG instead of generating one")
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
+    parser.add_argument("--history", action="store_true", help="Measure warm history and edits to duplicates on the generated image")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=1)
     affinity = parser.add_mutually_exclusive_group()
     affinity.add_argument("--cpu", type=int, help="Single logical CPU, default first available")
     affinity.add_argument("--stock", action="store_true", help="Inherit CPU affinity and use runtime thread defaults")
     args = parser.parse_args()
+    require(not (args.history and args.input), "--history requires the generated opaque image")
     require(args.rounds >= 1 and args.warmups >= 1, "Use at least one warmup and one sample")
     binaries = {p: getattr(args, p).expanduser().resolve(strict=True) for p in PROGRAMS}
     require(args.report.resolve() not in [*binaries.values(), args.input and args.input.resolve()],
@@ -289,6 +354,14 @@ def main():
             clients[name] = stack.enter_context(server(exe, root, envs[name]))
 
         print("Input", report["input"], "CPUs", report["cpus"], flush=True)
+        if args.history:
+            report["history"] = history(clients, roots, source, args.rounds, args.warmups)
+            for name, exe in binaries.items():
+                require(fingerprint(exe) == report["binaries"][name], f"{name} changed during the measurement")
+            for key in ("rounds", "jobs", "edits"):
+                del report[key]
+            args.report.write_text(json.dumps(report, indent=2) + "\n")
+            return
         for i in range(-args.warmups - 1, args.rounds):
             validate = i < -args.warmups
             order = PROGRAMS[::-1] if i % 2 else PROGRAMS

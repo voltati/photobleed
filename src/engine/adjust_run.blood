@@ -346,12 +346,12 @@ priv fn selected_row(a: Adjust, plan: AdjustPlan, old: Vec<u8>, shares: [u8], mu
 priv const ADJUST_ROWS: i32 = 512
 
 /// [adjusted] with the formula for every pixel. `r` is in document coordinates here.
-priv fn adjusted_by_place(a: Adjust, l: Layer, r: Rect, selection: Option<Mask>) -> Image {
-    let out = l.image.duplicate()
+priv fn adjusted_by_place(a: Adjust, l: Layer, im: Image, r: Rect, selection: Option<Mask>) -> Image {
+    let out = im.duplicate()
     let y0 = r.y
     while y0 < r.y + r.h {
         let band = Rect.new(r.x, y0, r.w, std.num.min(ADJUST_ROWS, r.y + r.h - y0))
-        let old = layer_pixels(l, band)
+        let old = layer_pixels(l, im, band)
         let buf = old.slice(0, old.len())
         apply_adjust(a, mut buf, band)
         let k: u64 = 0
@@ -411,6 +411,7 @@ pub fn Editor.finish_run(mut ed: Editor, mut run: AdjustRun) {
     }
     run.steps = 0
     let i = ed.doc.index_of(run.layer) ?? return
+    ed.doc.own(i)
     plan_row(plan, mut ed.doc.layers[i].image.pixels.view_of_mut())
 }
 
@@ -437,13 +438,13 @@ pub fn Editor.adjust_in_run(mut ed: Editor, a: Adjust, mut run: AdjustRun) fails
 /// Changes the pixels of the active layer, within the selection.
 pub fn Editor.adjust(mut ed: Editor, a: Adjust) fails { EditError } {
     let i = ed.pixel_target()?
+    let plan = plan_adjust(a)
     let l: view Layer = ed.doc.layers[i]
     let r = l.bounds()
     if ed.doc.selection is .Some(m) { r = r.intersect(m.bounds()) }
     if r.is_empty() { return }
-    let plan = plan_adjust(a)
-    let im = if plan is .Place { adjusted_by_place(a, l, r, ed.doc.selection) }
-        else { adjusted(a, plan, l.image, Rect.new(r.x - l.x, r.y - l.y, r.w, r.h), ed.doc.selection, l.x, l.y) }
+    let im = if plan is .Place { adjusted_by_place(a, l, ed.doc.picture(l), r, ed.doc.selection) }
+        else { adjusted(a, plan, ed.doc.picture(l), Rect.new(r.x - l.x, r.y - l.y, r.w, r.h), ed.doc.selection, l.x, l.y) }
     ed.begin(a.name())
     ed.swap_image(i, move im)
     ed.commit()

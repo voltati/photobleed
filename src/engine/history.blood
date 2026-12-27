@@ -237,12 +237,19 @@ fn Editor.close_entry(mut ed: Editor) -> Option<Entry> {
 
 /// Remembers the layer's pixels before they change in place.
 fn Editor.save_image(mut ed: Editor, i: u64) {
+    ed.doc.own(i)
     let p = Plane { layer: ed.doc.layers[i].id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(ed.doc.layers[i].image.duplicate()) }
     ed.keep(move p)
 }
 
 /// Puts a new image in the layer and remembers the old one.
 fn Editor.swap_image(mut ed: Editor, i: u64, move im: Image) {
+    ed.doc.release(i, [])
+    if ed.doc.layers[i].image.of != 0 {
+        // [pack_plane] cannot compare these later, when the layer they belong to may have changed too.
+        let old: view Image = ed.doc.picture(ed.doc.layers[i])
+        if old.width == im.width && old.height == im.height && old.pixels == im.pixels { return }
+    }
     let old = std.mem.replace(mut ed.doc.layers[i].image, move im)
     let id = ed.doc.layers[i].id
     ed.keep(move Plane { layer: id, kind: PlaneKind.Pixels, data: PlaneData.Pixels(move old) })
@@ -330,7 +337,7 @@ priv fn pack_plane(d: Document, move p: Plane, mut out: Vec<Plane>) -> Rect {
         .Pixels { image: old } => {
             if i < d.layers.len() {
                 let now: view Image = d.layers[i].image
-                if now.width == old.width && now.height == old.height {
+                if old.of == 0 && now.width == old.width && now.height == old.height {
                     let changed = changed_tiles(old.pixels, now.pixels, now.width, now.height, 4)
                     let r = around(changed)
                     if mostly(changed, now.width, now.height) {
@@ -451,10 +458,30 @@ priv fn swap_mask_bytes(move held: Option<Mask>, r: Rect, mut bytes: Vec<u8>) ->
     }
 }
 
+/// Gives the layers that keep their pixels a copy of those the entry takes away from them.
+/// All of it happens before the first exchange, since the planes of an entry belong together.
+priv fn Editor.part_for(mut ed: Editor, e: Entry) {
+    let shared = false
+    for l in ed.doc.layers { if l.image.of != 0 { shared = true } }
+    if !shared { return }
+    let staying = [l.id for l in e.shell.layers]
+    let gone = [l.id for l in ed.doc.layers if !staying.contains(l.id)]
+    let changed = gone.clone()
+    for p in e.planes {
+        if p.kind != PlaneKind.Pixels { continue }
+        let i = ed.doc.index_of(p.layer) ?? continue
+        if p.data is .Patch { .. } { if ed.doc.layers[i].image.of != 0 { ed.doc.own(i) } }
+        else { gone.push(p.layer) }
+        changed.push(p.layer)
+    }
+    for id in changed { if ed.doc.index_of(id) is .Some(i) { ed.doc.release(i, gone) } }
+}
+
 /// Puts the entry's state in the document and returns the state it replaced.
 fn Editor.swap_entry(mut ed: Editor, move e: Entry) -> Entry {
     let before = ed.doc.rect()
     let settled = same_shell(e.shell, ed.doc, true)
+    ed.part_for(e)
     let now = shell_of(ed.doc)
     let kept: Vec<Plane> = []
     let pool: Vec<Layer> = std.mem.replace(mut ed.doc.layers, [])

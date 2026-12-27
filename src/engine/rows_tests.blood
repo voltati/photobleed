@@ -160,7 +160,7 @@ priv fn plain_filter(l: Layer, f: Filter, canvas: Rect) -> (Image, Rect) {
     while y < out.y + out.h {
         let band = Rect.new(out.x, y, out.w, std.num.min(rows, out.y + out.h - y))
         let work = grown(band, reach).intersect(extent)
-        let buf = layer_pixels(l, work)
+        let buf = layer_pixels(l, l.image, work)
         premultiply(mut buf)
         match f {
             .GaussianBlur { radius } => {

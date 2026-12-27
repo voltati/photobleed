@@ -55,20 +55,20 @@ priv fn write_mask_plane(mut out: Vec<u8>, m: photobleed.engine.Mask) fails { Er
 
 // A Background without a transparency channel is how Photoshop knows it. That needs opaque pixels and no mask.
 // Any other Background keeps its two locks, which PhotoCraft also goes by.
-priv fn drops_alpha(layer: photobleed.engine.Layer, background: bool) -> bool {
-    if !background || layer.mask.is_some() || layer.image.pixels.len() == 0 { return false }
+priv fn drops_alpha(layer: photobleed.engine.Layer, im: photobleed.engine.Image, background: bool) -> bool {
+    if !background || layer.mask.is_some() || im.pixels.len() == 0 { return false }
     let i = 3u64
-    while i < layer.image.pixels.len() {
-        if layer.image.pixels[i] != 255 { return false }
+    while i < im.pixels.len() {
+        if im.pixels[i] != 255 { return false }
         i += 4
     }
     true
 }
 
 // Channel ids in file order, as the file stores them: colours, transparency, mask.
-priv fn channel_ids(layer: photobleed.engine.Layer, background: bool) -> Vec<u16> {
+priv fn channel_ids(layer: photobleed.engine.Layer, im: photobleed.engine.Image, background: bool) -> Vec<u16> {
     let ids: Vec<u16> = [0, 1, 2]
-    if !drops_alpha(layer, background) { ids.push(65535) }
+    if !drops_alpha(layer, im, background) { ids.push(65535) }
     if layer.mask.is_some() { ids.push(65534) }
     ids
 }
@@ -180,7 +180,7 @@ fn encode_psd(doc: photobleed.engine.Document, merged: photobleed.engine.Image) 
         let layer = doc.layers[n]
         if layer.mask is .Some(m) && (m.width != doc.width || m.height != doc.height) { fail .Corrupt }
         let background = n == 0 && layer.background && layer.is_pixel() && !layer.clipped
-        let ids = channel_ids(layer, background)
+        let ids = channel_ids(layer, doc.picture(layer), background)
         record(mut out, layer, background, ids, mut offsets)?
         stored.push(move ids)
     }
@@ -192,7 +192,7 @@ fn encode_psd(doc: photobleed.engine.Document, merged: photobleed.engine.Image) 
             if id == 65534 { if layer.mask is .Some(m) { write_mask_plane(mut out, m)? } }
             else {
                 let c = if id == 65535 { 3u64 } else { id.to_u64() }
-                write_planes(mut out, layer.image.pixels, layer.image.width, layer.image.height, c, 1, false, false)?
+                write_planes(mut out, doc.picture(layer).pixels, layer.image.width, layer.image.height, c, 1, false, false)?
             }
             out.put_u32_be(offsets[i], (out.len() - at).to_u32())
             i += 1

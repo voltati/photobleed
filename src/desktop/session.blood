@@ -228,7 +228,7 @@ fn Session.paint(mut s: Session) needs { Graphics } {
     frame(s.window,mut s.ui,s.editor.doc,s.preview,labels,s.editor.history_position())
 }
 
-fn run(path: str) -> u8 needs { Desktop } {
+pub fn run(path: str) -> u8 needs { Desktop } {
     if Gtk.init(0,0) == 0 {
         std.sys.Stdio.eprintln("Photobleed needs a graphical display. Run photobleed --help for batch commands.")
         return 1

@@ -146,7 +146,7 @@ pub fn Editor.begin_stroke(mut ed: Editor, brush: Brush, x: f32, y: f32, pressur
     if b.erase && !b.target_mask && ed.doc.is_background(ed.doc.layers[i].id) {
         b = Brush { color: ed.paper, mode: BlendMode.Normal, erase: false, ..b }
     }
-    if !b.target_mask { ed.grow_layer(i, ed.doc.rect()) }
+    if !b.target_mask && !ed.grow_layer(i, ed.doc.rect()) { ed.doc.own(i) }
     let columns = (ed.doc.width + TILE - 1) / TILE
     let rows = (ed.doc.height + TILE - 1) / TILE
     let tiles: Vec<StrokeTile> = []
@@ -322,7 +322,7 @@ fn Editor.grow_layer(mut ed: Editor, i: u64, r: Rect) -> bool {
     let b = ed.doc.layers[i].bounds()
     let u = b.union(r)
     if !b.is_empty() && u == b { return false }
-    let im = ed.doc.layers[i].image.cropped(Rect.new(u.x - b.x, u.y - b.y, u.w, u.h))
+    let im = ed.doc.picture(ed.doc.layers[i]).cropped(Rect.new(u.x - b.x, u.y - b.y, u.w, u.h))
     ed.swap_image(i, move im)
     ed.doc.layers[i].x = u.x
     ed.doc.layers[i].y = u.y
@@ -399,7 +399,7 @@ fn Editor.clear_selected(mut ed: Editor, i: u64) {
 fn Editor.sampled(ed: Editor) -> Image {
     if ed.doc.index_of(ed.doc.active) is .Some(i) {
         let l: view Layer = ed.doc.layers[i]
-        if l.is_pixel() { return l.image.cropped(Rect.new(-coord(l.x), -coord(l.y), ed.doc.width, ed.doc.height)) }
+        if l.is_pixel() { return ed.doc.picture(l).cropped(Rect.new(-coord(l.x), -coord(l.y), ed.doc.width, ed.doc.height)) }
     }
     ed.doc.composite()
 }

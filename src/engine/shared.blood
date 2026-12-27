@@ -1,0 +1,60 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// Kernel: a duplicated layer shares the pixels of the layer it came from until one of the two changes.
+// Why: PhotoCraft shares tiles by reference count. A Blood Vec has one owner, so a duplicate names that owner.
+// An undo entry may keep an image that names another layer. Entries are swapped in and out in order, so the
+// other layer again has the pixels of that moment whenever the entry is back in the document.
+// Test: shared_tests.blood
+namespace photobleed.engine
+
+/// The index of the layer that holds the pixels of layer `i`.
+fn Document.holder(d: Document, i: u64) -> u64 {
+    let at = i
+    for _ in 0..d.layers.len() {
+        if d.layers[at].image.of == 0 { return at }
+        at = d.index_of(d.layers[at].image.of) ?? return at
+    }
+    at
+}
+
+/// The pixels of a layer of this document, which may be those of another.
+pub fn Document.picture(d: Document, l: Layer) -> view Image {
+    if l.image.of == 0 { return l.image }
+    let i = d.index_of(l.image.of) ?? return l.image
+    d.layers[d.holder(i)].image
+}
+
+/// An image for a duplicate of layer `i`, without a copy of its bytes.
+fn Document.shared_image(d: Document, i: u64) -> Image {
+    let k = d.holder(i)
+    let im: view Image = d.layers[k].image
+    if im.pixels.len() == 0 { return im.duplicate() }
+    Image { width: im.width, height: im.height, pixels: [], of: d.layers[k].id }
+}
+
+/// Call before the bytes of layer `i` change, are replaced or leave the document. The oldest of the
+/// layers that share them, but for those in `gone`, gets a copy, and the others share that one.
+fn Document.release(mut d: Document, i: u64, gone: Vec<u64>) {
+    let id = d.layers[i].id
+    let heir = d.layers.len()
+    for k in 0..d.layers.len() {
+        if d.layers[k].image.of != id || gone.contains(d.layers[k].id) { continue }
+        if heir == d.layers.len() || d.layers[k].id < d.layers[heir].id { heir = k }
+    }
+    if heir == d.layers.len() { return }
+    let to = d.layers[heir].id
+    let im = d.picture(d.layers[heir]).duplicate()
+    d.layers[heir].image = move im
+    for k in 0..d.layers.len() {
+        if d.layers[k].image.of == id && !gone.contains(d.layers[k].id) { d.layers[k].image.of = to }
+    }
+}
+
+/// Call before the bytes of layer `i` change in place. No other layer reads them afterwards.
+fn Document.own(mut d: Document, i: u64) {
+    if d.layers[i].image.of != 0 {
+        let im = d.picture(d.layers[i]).duplicate()
+        d.layers[i].image = move im
+    }
+    d.release(i, [])
+}

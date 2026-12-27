@@ -14,7 +14,8 @@ priv fn serve_step(mut s: ServeSession, roots: ServeRoots, step: std.json.Value)
     if !step.is_object() { fail .Invalid("Expected a batch step object.") }
     if has(step, "command") { return serve_execute(mut s, step)? }
     check_keys("batch step", step, "method params")?
-    serve_method(mut s, roots, string(step, "method", "")?, serve_params(step)?)?
+    let empty = empty_params()
+    serve_method(mut s, roots, string(step, "method", "")?, serve_params(step, empty)?)?
 }
 
 priv fn serve_batch(mut s: ServeSession, roots: ServeRoots, p: std.json.Value, budget: u64) -> str needs { std.os.Libc, photobleed.formats.Codec } fails { Problem } {
@@ -57,7 +58,8 @@ priv fn serve_request(mut s: ServeSession, roots: ServeRoots, req: std.json.Valu
     if !req.is_object() { fail .Invalid("Expected a request object.") }
     check_keys("request", req, "id method params")?
     let method = string(req, "method", "")?
-    let p = serve_params(req)?
+    let empty = empty_params()
+    let p = serve_params(req, empty)?
     if method == "batch" { return serve_batch(mut s, roots, p, budget)? }
     serve_method(mut s, roots, method, p)?
 }
@@ -79,7 +81,8 @@ priv fn serve_reply(mut s: ServeSession, roots: ServeRoots, data: [u8]) needs { 
     for ch in data {
         if ch != 32 && ch != 9 && ch != 13 {
             let response = serve_frame(mut s, roots, data)
-            std.sys.Stdio.write_out_no_sigpipe("$response\n") ?? fail .Invalid("Cannot write the serve reply.")
+            response.push("\n")
+            std.sys.Stdio.write_out_no_sigpipe(response) ?? fail .Invalid("Cannot write the serve reply.")
             return
         }
     }
@@ -87,7 +90,7 @@ priv fn serve_reply(mut s: ServeSession, roots: ServeRoots, data: [u8]) needs { 
 
 // Read bounded chunks so a peer can send several commands in one write, or
 // pause mid-request. Discard an overlong line through LF without buffering it.
-fn serve(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.Codec, std.sys.Stdio } fails { Problem, photobleed.formats.Error } {
+fn serve(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.Codec, std.sys.Stdio } fails { Problem } {
     let roots = serve_roots(args)?
     defer ServeRoots.close(move roots)
     let s = ServeSession.new()
@@ -108,12 +111,20 @@ fn serve(args: [str]) -> u8 needs { std.os.Libc, photobleed.formats.Codec, std.s
                 let error = serve_failure("null", "Request exceeds 1 MiB.")
                 std.sys.Stdio.write_out_no_sigpipe("$error\n") ?? fail .Invalid("Cannot write the serve reply.")
             }
-            if !discard { pending.push_bytes(data[at..end]) }
-            if end < n {
-                if !discard { serve_reply(mut s, roots, pending.view_of())? }
-                pending.clear()
-                discard = false
+            if !discard {
+                // Borrow complete lines from this read. Only a line split
+                // across reads needs storage beyond the current chunk.
+                if end < n && pending.len() == 0 {
+                    serve_reply(mut s, roots, data[at..end])?
+                } else {
+                    pending.push_bytes(data[at..end])
+                    if end < n {
+                        serve_reply(mut s, roots, pending.view_of())?
+                        pending.clear()
+                    }
+                }
             }
+            if end < n { discard = false }
             at = end + 1
         }
     }

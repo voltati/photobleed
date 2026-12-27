@@ -74,24 +74,37 @@ fn commands() -> Vec<Spec> {
     v
 }
 
+// The registry stores space-separated parameter names. Compare whole
+// names in place, including when a command has no accepted parameters.
+priv fn accepts(params: [u8], key: [u8]) -> bool {
+    if key.len() == 0 { return false }
+    let at = 0u64
+    while at < params.len() {
+        let end = std.bytes.find_byte(params, at, params.len(), 32)
+        if std.bytes.eq(params[at..end], key) { return true }
+        at = end + 1
+    }
+    false
+}
+
 fn check_keys(id: str, p: std.json.Value, params: str) fails { Problem } {
-    let allowed = std.text.split_whitespace(params)
     if p is .Object { keys, .. } {
         for i in 0..keys.len() {
-            let k = keys[i].clone()
-            let found = false
-            for key in allowed { if key == k { found = true; break } }
-            if !found { fail .Invalid("$id does not support parameter $k.") }
+            let k: view str = keys[i]
+            if !accepts(params, k) { fail .Invalid("$id does not support parameter $k.") }
             for j in 0..i { if keys[j] == k { fail .Invalid("Repeated parameter $k.") } }
         }
     }
 }
 
 fn validate(step: Step, registry: Vec<Spec>) fails { Problem } {
+    validate_command(step.id, step.params, registry)?
+}
+
+fn validate_command(id: str, p: std.json.Value, registry: Vec<Spec>) fails { Problem } {
     for spec in registry {
-        if spec.id == step.id { check_keys(step.id, step.params, spec.params)?; return }
+        if spec.id == id { check_keys(id, p, spec.params)?; return }
     }
-    let id = step.id.clone()
     fail .Invalid("Unknown command $id. Run photobleed commands to list supported IDs.")
 }
 

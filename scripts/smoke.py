@@ -3,6 +3,7 @@ import ctypes as C
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import tempfile
 import time
@@ -70,7 +71,7 @@ class Attributes(C.Structure):
         ("reserved", C.c_long * 16),
     ]
 
-def focus_top():
+def focus_top(compact=False):
     # An isolated Xvfb has no window manager to focus modal dialogs.
     root = x.XDefaultRootWindow(display)
     window = C.c_ulong()
@@ -82,12 +83,16 @@ def focus_top():
         attrs = Attributes()
         if not x.XGetWindowAttributes(display, w, C.byref(attrs)):
             continue
+        if compact and (attrs.width >= 650 or attrs.height >= 300):
+            continue
         if attrs.width > 200 and attrs.state == 2:
             x.XSetInputFocus(display, w, 2, 0)
             x.XFree(children)
             settle(0.05)
-            return
+            return True
     x.XFree(children)
+    if compact:
+        return False
     raise AssertionError("No focusable GTK window")
 
 def enter_name(filename):
@@ -130,6 +135,19 @@ def exercise():
     key("Control_L", "z")
     expect(580, 350, 0xfc5757)
     capture("shape")
+    # Draw the duplicated layer and its thumbnail, then change only the
+    # new pixels. Removing both edits should restore the original.
+    key("Control_L", "j")
+    settle()
+    expect(580, 350, 0xfc5757)
+    click(163, 19)
+    click(211, 399)
+    expect(580, 350, 0x03a8a8)
+    key("Control_L", "z")
+    expect(580, 350, 0xfc5757)
+    key("Control_L", "z")
+    settle()
+    expect(580, 350, 0xfc5757)
     # Try closing before a save. Escape must return to the same canvas.
     key("Control_L", "q")
     settle(0.35)
@@ -149,6 +167,34 @@ def exercise():
     key("Control_L","q")
     assert app.wait(5) == 0
 
+def check_open():
+    settle(0.6)
+    focus_top()
+    expect(350, 260, 0x2c75f2)
+    expect(580, 350, 0xfc5757)
+    key("Control_L", "q")
+    assert app.wait(5) == 0
+
+def check_install(work):
+    # A missing desktop must leave CLI commands available. A launcher
+    # symlink must use its real sibling, never a program in the cwd or PATH.
+    directory = Path(work) / "missing"
+    directory.mkdir()
+    program = directory / "photobleed"
+    shutil.copy2(exe, program)
+    sp.run([program, "--help"], cwd=work, check=True, capture_output=True)
+    helper = Path(work) / "photobleed-desktop"
+    helper.symlink_to("/bin/true")
+    env = dict(os.environ, PATH=work + ":" + os.environ.get("PATH", ""))
+    failed = sp.run([program], cwd=work, env=env, capture_output=True, timeout=5)
+    assert failed.returncode == 1 and b"Install photobleed-desktop" in failed.stderr, failed
+    (directory / "photobleed-desktop").symlink_to(program)
+    failed = sp.run([program], cwd=work, env=env, capture_output=True, timeout=5)
+    assert failed.returncode == 1 and b"points to the launcher" in failed.stderr, failed
+    alias = Path(work) / "alias"
+    alias.symlink_to(exe)
+    return alias
+
 def reopen():
     settle(0.6)
     focus_top()
@@ -157,12 +203,22 @@ def reopen():
     capture("reopened")
     key("Control_L", "Shift_L", "e")
     enter_name("export.png")
-    focus_top()
+    # Wait until the chooser has actually yielded to the export dialog.
+    # A busy GTK image loader can take longer than the initial key delay.
+    for _ in range(50):
+        if focus_top(compact=True):
+            break
+        settle(0.1)
+    else:
+        raise AssertionError("Export confirmation did not appear")
     capture("warning")
     key("Return")
-    settle(0.8)
-    focus_top()
     out = Path(work) / "export.png"
+    for _ in range(50):
+        settle(0.1)
+        if out.exists():
+            break
+    focus_top()
     assert out.exists(), list(Path(work).iterdir())
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     key("Control_L", "q")
@@ -183,8 +239,11 @@ with tempfile.TemporaryDirectory() as work:
         os.environ["DISPLAY"] = ":" + number.decode()
         display = C.c_void_p(x.XOpenDisplay(None))
         assert display
-        for fn, args in [(exercise, []), (reopen, ["smoke.pbleed"])]:
-            app = sp.Popen([exe, *args], cwd=work)
+        alias = check_install(work)
+        for fn, args in [(exercise, []), (check_open, ["smoke.pbleed"]), (reopen, ["--", "-copy with spaces.pbleed"])]:
+            if fn == reopen:
+                shutil.copyfile(Path(work) / "smoke.pbleed", Path(work) / args[-1])
+            app = sp.Popen([alias, *args], cwd=work)
             try:
                 fn()
             finally:

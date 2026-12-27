@@ -20,19 +20,19 @@ priv fn render_flat(d: Document, r: Rect, part: Rect, mut out: Image) -> bool {
     let base: view Layer = d.layers[first]
     if base.blend == BlendMode.Dissolve { return false }
     if base.opacity < 1.0 || base.fill < 1.0 || (base.mask_enabled && base.mask is .Some(_)) {
-        return second == d.layers.len() && draw_span_layer(base, r, part, true, mut out)
+        return second == d.layers.len() && draw_span_layer(d, base, r, part, true, mut out)
     }
     if second < d.layers.len() {
         let top: view Layer = d.layers[second]
-        if !span_mode(top.blend) || !opaque_under(base, part.intersect(top.bounds())) { return false }
+        if !span_mode(top.blend) || !opaque_under(d, base, part.intersect(top.bounds())) { return false }
     }
-    copy_layer(base, r, part, mut out)
-    second == d.layers.len() || draw_span_layer(d.layers[second], r, part, false, mut out)
+    copy_layer(d, base, r, part, mut out)
+    second == d.layers.len() || draw_span_layer(d, d.layers[second], r, part, false, mut out)
 }
 
-priv fn copy_layer(base: Layer, r: Rect, part: Rect, mut out: Image) {
+priv fn copy_layer(d: Document, base: Layer, r: Rect, part: Rect, mut out: Image) {
     let area = part.intersect(base.bounds())
-    let src = base.image.pixels.view_of()
+    let src = d.picture(base).pixels.view_of()
     let dst = out.pixels.view_of_mut()
     let start = ((area.y - base.y).to_u64() * base.image.width.to_u64() + (area.x - base.x).to_u64()) * 4
     let at = ((area.y - r.y).to_u64() * r.w.to_u64() + (area.x - r.x).to_u64()) * 4
@@ -69,22 +69,22 @@ priv fn span_mode(m: BlendMode) -> bool {
 
 /// A single scaled layer or a second layer over an opaque backdrop. No rounding
 /// between layers: the backdrop must be byte-exact wherever the upper layer lands.
-priv fn draw_span_layer(l: Layer, r: Rect, part: Rect, clear: bool, mut out: Image) -> bool {
+priv fn draw_span_layer(d: Document, l: Layer, r: Rect, part: Rect, clear: bool, mut out: Image) -> bool {
     if !span_mode(l.blend) { return false }
     let area = part.intersect(l.bounds())
     if l.mask_enabled && l.mask is .Some(m) {
         if area.x + area.w > m.width || area.y + area.h > m.height { return false }
-        return draw_rows(l, r, area, clear, m.data.view_of(), m.width, mut out)
+        return draw_rows(d, l, r, area, clear, m.data.view_of(), m.width, mut out)
     }
-    draw_rows(l, r, area, clear, l.image.pixels[0..0], 0, mut out)
+    draw_rows(d, l, r, area, clear, l.image.pixels[0..0], 0, mut out)
 }
 
-priv fn draw_rows(l: Layer, r: Rect, area: Rect, clear: bool, mask: [u8], stride: i32, mut out: Image) -> bool {
+priv fn draw_rows(d: Document, l: Layer, r: Rect, area: Rect, clear: bool, mask: [u8], stride: i32, mut out: Image) -> bool {
     let opacity = unit_or(l.opacity, 1.0)
     let fill = unit_or(l.fill, 1.0)
     // Keep reciprocals of tiny alpha values on the original floating point path.
     if opacity * fill < 0.000000000001 { return false }
-    let src = l.image.pixels.view_of()
+    let src = d.picture(l).pixels.view_of()
     let dst = out.pixels.view_of_mut()
     let start = ((area.y - l.y).to_u64() * l.image.width.to_u64() + (area.x - l.x).to_u64()) * 4
     let at = ((area.y - r.y).to_u64() * r.w.to_u64() + (area.x - r.x).to_u64()) * 4

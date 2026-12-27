@@ -105,8 +105,8 @@ priv fn check_project(doc: photobleed.engine.Document) fails { Error } {
         if !l.opacity.is_finite() || !l.fill.is_finite() || l.opacity < 0.0 || l.opacity > 1.0 || l.fill < 0.0 || l.fill > 1.0 { fail .Corrupt }
         if l.is_pixel() && (l.image.width != 0 || l.image.height != 0) { check_size(l.image.width, l.image.height)? }
         else if l.image.width != 0 || l.image.height != 0 { fail .Corrupt }
-        if l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
-        total += l.image.pixels.len()
+        if doc.picture(l).pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
+        total += doc.picture(l).pixels.len()
         if l.mask is .Some(m) { total += mask_size(m, doc.width, doc.height)? }
         if total > BYTE_LIMIT { fail .Size }
     }
@@ -126,7 +126,7 @@ fn encode_project(doc: photobleed.engine.Document) -> Vec<u8> fails { Error } {
             visible: l.visible, locked: l.locked, clipped: l.clipped, opacity: l.opacity, fill: l.fill, blend: l.blend })?
         out.push(if l.background { 1 } else { 0 })
         put_json(mut out, l.kind)?
-        payload(mut out, l.image.pixels)?
+        payload(mut out, doc.picture(l).pixels)?
         if l.mask is .Some(m) { put_mask(mut out, m)? }
     }
     if out.len() + 4 > BYTE_LIMIT { fail .Size }

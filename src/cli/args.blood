@@ -85,7 +85,7 @@ fn parse(args: [str]) -> Plan fails { Problem } {
     plan
 }
 
-fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+pub fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
     if a == b { return true }
     let left = std.sys.Fs.resolve(a) ?? a.clone()
     let right = std.sys.Fs.resolve(b) ?? b.clone()

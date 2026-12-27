@@ -36,7 +36,7 @@ priv fn render_bands(d: Document, r: Rect, part: Rect, mut out: Image) {
 pub fn Document.layer_thumbnail(d: Document, id: u64, size: i32) -> Image {
     let i = if d.index_of(id) is .Some(k) { k } else { return Image.new(1, 1) }
     let l: view Layer = d.layers[i]
-    if l.is_pixel() { return thumbnail(l.image, size) }
+    if l.is_pixel() { return thumbnail(d.picture(l), size) }
     if !l.is_group() { return Image.new(1, 1) }
     let out = Image.new(d.width, d.height)
     let y: i32 = 0
@@ -171,7 +171,7 @@ priv fn render_unit(d: Document, l: Layer, clips: [u64], r: Rect, mut dst: Vec<P
         src = clear_pixels(part)
         render_level(d, l.id, part, mut src)
     } else if clips.len() > 0 {
-        src = read_pixels(l.image, Rect.new(part.x - l.x, part.y - l.y, part.w, part.h))
+        src = read_pixels(d.picture(l), Rect.new(part.x - l.x, part.y - l.y, part.w, part.h))
     }
     for c in clips { render_clip(d, d.layers[c], part, mut src) }
     let mode = if l.blend == BlendMode.PassThrough { BlendMode.Normal } else { l.blend }
@@ -181,7 +181,7 @@ priv fn render_unit(d: Document, l: Layer, clips: [u64], r: Rect, mut dst: Vec<P
     // pixels in place and keep the backdrop in floating point until the final layer.
     let direct = src.len() == 0
     let masked = l.has_mask()
-    let bytes = l.image.pixels.view_of()
+    let bytes = d.picture(l).pixels.view_of()
     let i: u64 = 0
     for y in part.y..part.y + part.h {
         let at = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
@@ -227,7 +227,7 @@ priv fn render_clip(d: Document, l: Layer, part: Rect, mut base: Vec<Px>) {
     } else {
         let own = part.intersect(l.bounds())
         if own.is_empty() { return }
-        let pixels = read_pixels(l.image, Rect.new(own.x - l.x, own.y - l.y, own.w, own.h))
+        let pixels = read_pixels(d.picture(l), Rect.new(own.x - l.x, own.y - l.y, own.w, own.h))
         let i: u64 = 0
         for y in own.y..own.y + own.h {
             let at = (y - part.y).to_u64() * part.w.to_u64() + (own.x - part.x).to_u64()

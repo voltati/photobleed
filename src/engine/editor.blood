@@ -95,6 +95,9 @@ pub fn Editor.set_adjustment(mut ed: Editor, id: u64, move a: Adjust) fails { Ed
 
 /// Takes the layers of `ids` out of the document into the history.
 fn Editor.remove_layers(mut ed: Editor, ids: Vec<u64>) {
+    for i in 0..ed.doc.layers.len() {
+        if ids.contains(ed.doc.layers[i].id) { ed.doc.release(i, ids) }
+    }
     let pool: Vec<Layer> = std.mem.replace(mut ed.doc.layers, [])
     for l in move pool {
         if ids.contains(l.id) { ed.keep_layer(move l) } else { ed.doc.layers.push(move l) }
@@ -131,7 +134,7 @@ pub fn Editor.duplicate_layer(mut ed: Editor, id: u64) -> u64 fails { EditError 
         let i = ed.doc.index_of(old) ?? continue
         let l = layer_shell(ed.doc.layers[i])
         l.background = false
-        l.image = ed.doc.layers[i].image.duplicate()
+        l.image = ed.doc.shared_image(i)
         if ed.doc.layers[i].mask is .Some(m) { l.mask = .Some(m.duplicate()) }
         l.name = if old == id { "${l.name} copy" } else { l.name.clone() }
         let new = ed.doc.push_layer(move l)
@@ -307,13 +310,15 @@ pub fn Editor.merge_down(mut ed: Editor, id: u64) fails { EditError } {
     ed.begin("Merge Down")
     let gone = ed.family(id)
     let base = ed.doc.layers[b].id
+    // First, so that a duplicate merged into its original needs no copy.
+    ed.remove_layers(gone)
+    b = ed.doc.index_of(base) ?? b
     ed.swap_image(b, move out)
     if ed.doc.layers[b].mask is .Some(_) { ed.swap_mask(b, .None) }
     ed.doc.layers[b].x = area.x
     ed.doc.layers[b].y = area.y
     ed.doc.layers[b].opacity = 1.0
     ed.doc.layers[b].fill = 1.0
-    ed.remove_layers(gone)
     ed.doc.active = base
     ed.commit()
 }
@@ -322,6 +327,7 @@ priv fn merge_pair(d: Document, lower: u64, upper: u64, area: Rect) -> Image {
     let out = Image.new(area.w, area.h)
     let top: view Layer = d.layers[upper]
     let base: view Layer = d.layers[lower]
+    let under: view Image = d.picture(base)
     let y: i32 = 0
     while y < area.h {
         let band = Rect.new(area.x, area.y + y, area.w, std.num.min(BAND, area.h - y))
@@ -330,7 +336,7 @@ priv fn merge_pair(d: Document, lower: u64, upper: u64, area: Rect) -> Image {
         let i: u64 = 0
         for py in band.y..band.y + band.h {
             for px in band.x..band.x + band.w {
-                let p = Px.from_rgba(base.image.get(px - base.x, py - base.y))
+                let p = Px.from_rgba(under.get(px - base.x, py - base.y))
                 p.a = p.a * k * base.shows(px, py)
                 buf[i] = p
                 i = i + 1
@@ -561,7 +567,7 @@ pub fn Editor.copy_selection(ed: Editor) -> Clip fails { EditError } {
     if !l.is_pixel() { fail EditError.NotPixel }
     let r = if ed.doc.selection is .Some(m) { m.bounds().intersect(l.bounds()) } else { l.bounds() }
     if r.is_empty() { fail EditError.NoSelection }
-    let im = l.image.cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
+    let im = ed.doc.picture(l).cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
     if ed.doc.selection is .Some(m) {
         let k: u64 = 3
         for y in r.y..r.y + r.h {

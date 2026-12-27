@@ -1,0 +1,271 @@
+// Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+// Licensed under MIT OR Apache-2.0.
+// A duplicated layer shares its pixels until it or its original changes, and nobody can tell.
+namespace photobleed.engine
+
+/// Every layer reads as many bytes as its size needs, from a layer that has its own.
+priv fn sound(d: Document) -> bool {
+    for l in d.layers {
+        let im: view Image = d.picture(l)
+        if im.of != 0 || im.width != l.image.width || im.height != l.image.height { return false }
+        if im.pixels.len() != im.width.to_u64() * im.height.to_u64() * 4 { return false }
+        if l.image.of != 0 && l.image.pixels.len() != 0 { return false }
+    }
+    true
+}
+
+/// Gives every layer its own pixels, as if duplicates were copied at once.
+priv fn own_all(mut ed: Editor) { for i in 0..ed.doc.layers.len() { if ed.doc.layers[i].image.of != 0 { ed.doc.own(i) } } }
+
+priv fn layer_bytes(d: Document, id: u64) -> Vec<u8> {
+    let i = d.index_of(id) ?? return []
+    d.picture(d.layers[i]).pixels.clone()
+}
+
+priv fn shares(d: Document, id: u64) -> bool { if d.index_of(id) is .Some(i) { d.layers[i].image.of != 0 } else { false } }
+
+test "a duplicate holds no pixels until one of the two changes" {
+    for change_copy in [false, true] {
+        let ed = white_editor(40, 30)?
+        ed.fill(red(), 1.0, BlendMode.Normal)?
+        let a = ed.doc.active
+        let before = layer_bytes(ed.doc, a)
+        let b = ed.duplicate_layer(a)?
+        let c = ed.duplicate_layer(b)?
+        assert shares(ed.doc, b) && shares(ed.doc, c) && !shares(ed.doc, a)
+        assert layer_bytes(ed.doc, b) == before && layer_bytes(ed.doc, c) == before
+        let changed = if change_copy { b } else { a }
+        ed.select_layer(changed)?
+        ed.adjust(Adjust.Invert)?
+        assert sound(ed.doc)
+        for id in [a, b, c] { assert (layer_bytes(ed.doc, id) == before) == (id != changed) }
+        ed.undo()?
+        for id in [a, b, c] { assert layer_bytes(ed.doc, id) == before }
+        ed.redo()?
+        assert sound(ed.doc)
+        for id in [a, b, c] { assert (layer_bytes(ed.doc, id) == before) == (id != changed) }
+    }
+}
+
+test "undo keeps the pixels of a layer whose holder it removes" {
+    // The younger duplicate lies below the older one when the original changes or goes.
+    for (delete, reorder) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ed = white_editor(24, 18)?
+        ed.fill(blue(), 1.0, BlendMode.Normal)?
+        let a = ed.doc.active
+        let before = layer_bytes(ed.doc, a)
+        let states: Vec<u64> = [digest(ed.doc)]
+        let b = ed.duplicate_layer(a)?
+        states.push(digest(ed.doc))
+        let c = ed.duplicate_layer(a)?
+        states.push(digest(ed.doc))
+        if reorder {
+            ed.reorder_layer(c, 2)?
+            states.push(digest(ed.doc))
+        }
+        if delete { ed.delete_layer(a)? } else {
+            ed.select_layer(a)?
+            ed.adjust(Adjust.Invert)?
+        }
+        states.push(digest(ed.doc))
+        assert sound(ed.doc)
+        assert layer_bytes(ed.doc, b) == before && layer_bytes(ed.doc, c) == before
+        let n = states.len() - 1
+        for _ in 0i32..2 {
+            for k in 0..n {
+                ed.undo()?
+                assert sound(ed.doc)
+                assert digest(ed.doc) == states[n - 1 - k]
+            }
+            for k in 0..n {
+                ed.redo()?
+                assert sound(ed.doc)
+                assert digest(ed.doc) == states[k + 1]
+            }
+        }
+    }
+}
+
+test "undo parts a layer from a younger holder" {
+    // No order of edits reaches this, since the oldest layer takes the pixels over. Undo must cope all the same.
+    let ed = white_editor(24, 18)?
+    let a = ed.doc.active
+    let b = ed.duplicate_layer(a)?
+    let before = layer_bytes(ed.doc, b)
+    let c = ed.duplicate_layer(a)?
+    let i = ed.doc.index_of(b) ?? 0
+    let k = ed.doc.index_of(c) ?? 0
+    ed.doc.own(k)
+    ed.doc.layers[i].image = ed.doc.shared_image(k)
+    ed.undo()?
+    assert sound(ed.doc)
+    assert layer_bytes(ed.doc, b) == before
+    ed.redo()?
+    assert sound(ed.doc)
+    assert layer_bytes(ed.doc, c) == before
+}
+
+test "a cancelled step brings back a deleted holder, and redo still works" {
+    let ed = white_editor(24, 18)?
+    let a = ed.doc.active
+    let b = ed.duplicate_layer(a)?
+    let two = digest(ed.doc)
+    let _ = ed.duplicate_layer(a)?
+    let three = digest(ed.doc)
+    ed.undo()?
+    ed.begin_step("Fails")
+    ed.delete_layer(a)?
+    ed.select_layer(b)?
+    ed.adjust(Adjust.Invert)?
+    ed.cancel_step()
+    assert sound(ed.doc)
+    assert digest(ed.doc) == two
+    ed.redo()?
+    assert sound(ed.doc)
+    assert digest(ed.doc) == three
+}
+
+test "layers in duplicated groups change alone" {
+    let ed = white_editor(30, 20)?
+    let g = ed.add_group("G")?
+    let k = ed.add_image_layer("K", move Image.filled(12, 9, red()), 4, 5)?
+    ed.set_parent(k, g)?
+    ed.add_mask(k)?
+    let before = layer_bytes(ed.doc, k)
+    let one = ed.duplicate_layer(g)?
+    let two = ed.duplicate_layer(one)?
+    let kids = [l.id for l in ed.doc.layers if l.is_pixel() && (l.parent == one || l.parent == two)]
+    assert kids.len() == 2
+    ed.set_visible(one, false)?
+    ed.select_layer(k)?
+    ed.stroke(Brush { size: 6.0, color: blue(), ..Brush.default() }, [StrokePoint { x: 8.0, y: 8.0, pressure: 1.0 }])?
+    assert layer_bytes(ed.doc, k) != before
+    for id in kids { assert layer_bytes(ed.doc, id) == before }
+    assert sound(ed.doc)
+    ed.delete_layer(g)?
+    for id in kids { assert layer_bytes(ed.doc, id) == before }
+    ed.undo()?
+    ed.undo()?
+    assert layer_bytes(ed.doc, k) == before
+    assert sound(ed.doc)
+}
+
+test "a change that alters nothing records nothing on a duplicate" {
+    let ed = white_editor(24, 18)?
+    let b = ed.duplicate_layer(ed.doc.active)?
+    let at = ed.history_position()
+    ed.adjust(Adjust.BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false })?
+    assert ed.history_position() == at
+    assert shares(ed.doc, b)
+}
+
+test "a stroke on an original or its duplicate can be cancelled" {
+    for on_copy in [false, true] {
+        let ed = white_editor(40, 30)?
+        let a = ed.doc.active
+        let b = ed.duplicate_layer(a)?
+        ed.select_layer(if on_copy { b } else { a })?
+        let start = digest(ed.doc)
+        ed.begin_stroke(Brush { color: red(), ..Brush.default() }, 4.0, 4.0, 1.0)?
+        ed.stroke_to(30.0, 20.0, 1.0)
+        assert sound(ed.doc)
+        assert layer_bytes(ed.doc, a) != layer_bytes(ed.doc, b)
+        ed.cancel_stroke()
+        assert digest(ed.doc) == start
+    }
+}
+
+test "forty duplicates share one image and part one at a time" {
+    let ed = white_editor(64, 48)?
+    let a = ed.doc.active
+    let ids: Vec<u64> = [a]
+    for _ in 0i32..40 { ids.push(ed.duplicate_layer(a)?) }
+    let held: u64 = 0
+    for l in ed.doc.layers { held = held + l.image.pixels.len() }
+    assert held == 64 * 48 * 4
+    ed.delete_layer(a)?
+    held = 0
+    for l in ed.doc.layers { held = held + l.image.pixels.len() }
+    assert held == 64 * 48 * 4
+    assert sound(ed.doc)
+    ed.go_to_history(0)?
+    assert ed.doc.layers.len() == 1 && sound(ed.doc)
+}
+
+/// Any edit, but often one that makes, changes or removes a duplicate.
+priv fn random_shared_edit(mut ed: Editor, s: u32) fails { EditError } {
+    let n = ed.doc.layers.len()
+    if n == 0 { return random_edit(mut ed, s)? }
+    let id = ed.doc.layers[(s >> 9).to_u64() % n].id
+    match (s >> 4) % 12 {
+        0 | 1 | 2 => { let _ = ed.duplicate_layer(id)? },
+        3 => ed.delete_layer(id)?,
+        4 => ed.select_layer(id)?,
+        5 => ed.adjust(some_adjust(s >> 7))?,
+        6 => ed.reorder_layer(id, (s >> 14).to_u64() % n)?,
+        7 => ed.merge_down(id)?,
+        _ => random_edit(mut ed, s >> 3)?,
+    }
+}
+
+test "shared pixels behave as copies through any edits, undo, redo and cancelled steps" {
+    for seed in 1u32..13 {
+        let ed = white_editor(110, 70)?
+        let eager = white_editor(110, 70)?
+        let s = seed * 15485863 % 1000003
+        let shared: u64 = 0
+        for _ in 0i32..90 {
+            s = next_random(s)
+            let r = (s >> 3) % 20
+            if ed.doc.layers.len() == 0 || ed.doc.layers.len() > 12 {
+                ed.flatten() ?? { let _ = ed.add_layer("L")? }
+                eager.flatten() ?? { let _ = eager.add_layer("L")? }
+            } else if r < 4 {
+                for _ in 0..r + 1 { ed.undo() ?? () }
+                for _ in 0..r + 1 { eager.undo() ?? () }
+            } else if r < 6 {
+                for _ in 0..r - 2 { ed.redo() ?? () }
+                for _ in 0..r - 2 { eager.redo() ?? () }
+            } else if r < 8 {
+                ed.begin_step("S")
+                eager.begin_step("S")
+                for _ in 0i32..3 {
+                    s = next_random(s)
+                    random_shared_edit(mut ed, s) ?? ()
+                    random_shared_edit(mut eager, s) ?? ()
+                    own_all(mut eager)
+                }
+                if r == 6 {
+                    ed.cancel_step()
+                    eager.cancel_step()
+                } else {
+                    ed.end_step()
+                    eager.end_step()
+                }
+            } else {
+                random_shared_edit(mut ed, s) ?? ()
+                random_shared_edit(mut eager, s) ?? ()
+            }
+            own_all(mut eager)
+            for l in ed.doc.layers { if l.image.of != 0 { shared = shared + 1 } }
+            assert sound(ed.doc)
+            assert ed.history_position() == eager.history_position()
+            assert digest(ed.doc) == digest(eager.doc)
+            assert ed.doc.composite().pixels == eager.doc.composite().pixels
+        }
+        assert shared > 0
+        let n = ed.history_position()
+        for _ in 0..n {
+            ed.undo()?
+            eager.undo()?
+            assert sound(ed.doc)
+            assert digest(ed.doc) == digest(eager.doc)
+        }
+        for _ in 0..n {
+            ed.redo()?
+            eager.redo()?
+            assert sound(ed.doc)
+            assert digest(ed.doc) == digest(eager.doc)
+        }
+    }
+}

@@ -294,15 +294,15 @@ priv fn emboss(mut buf: Vec<Px>, w: i32, h: i32, angle: f32, height: f32, k: f32
     }
 }
 
-/// The document area `r` of the layer, transparent where the layer has no pixels.
-priv fn layer_pixels(l: Layer, r: Rect) -> Vec<Px> {
+/// The document area `r` of the layer whose pixels are `im`, transparent where it has none.
+priv fn layer_pixels(l: Layer, im: Image, r: Rect) -> Vec<Px> {
     let buf = clear_pixels(r)
     let part = r.intersect(l.bounds())
     for y in part.y..part.y + part.h {
-        let from = ((y - l.y).to_u64() * l.image.width.to_u64() + (part.x - l.x).to_u64()) * 4
+        let from = ((y - l.y).to_u64() * im.width.to_u64() + (part.x - l.x).to_u64()) * 4
         let at = (y - r.y).to_u64() * r.w.to_u64() + (part.x - r.x).to_u64()
         for _ in 0..part.w {
-            buf[at] = Px { r: unit(l.image.pixels[from]), g: unit(l.image.pixels[from + 1]), b: unit(l.image.pixels[from + 2]), a: unit(l.image.pixels[from + 3]) }
+            buf[at] = Px { r: unit(im.pixels[from]), g: unit(im.pixels[from + 1]), b: unit(im.pixels[from + 2]), a: unit(im.pixels[from + 3]) }
             from = from + 4
             at = at + 1
         }
@@ -317,7 +317,7 @@ pub fn Editor.filter(mut ed: Editor, f: Filter) fails { EditError } {
     let i = ed.pixel_target()?
     if !f.is_valid() { fail EditError.BadArgument }
     let bounds = ed.doc.layers[i].bounds()
-    let content = ed.doc.layers[i].image.content_bounds()
+    let content = ed.doc.picture(ed.doc.layers[i]).content_bounds()
     if content.is_empty() { return }
     let shown = Rect.new(content.x + bounds.x, content.y + bounds.y, content.w, content.h)
     let extent = ed.doc.rect().union(shown)
@@ -330,7 +330,7 @@ pub fn Editor.filter(mut ed: Editor, f: Filter) fails { EditError } {
         if radius <= 4.0 { return ed.convolve_layer(i, f, out, extent, gaussian_blur_kernel(radius)) }
     }
     let from = layer_shell(ed.doc.layers[i])
-    from.image = ed.doc.layers[i].image.duplicate()
+    from.image = ed.doc.picture(ed.doc.layers[i]).duplicate()
     ed.begin(f.name())
     if !ed.grow_layer(i, out) { ed.save_image(i) }
     // Bands keep the float copy small on big images. Each reads what its filter reaches.
@@ -339,7 +339,7 @@ pub fn Editor.filter(mut ed: Editor, f: Filter) fails { EditError } {
     while y < out.y + out.h {
         let band = Rect.new(out.x, y, out.w, std.num.min(rows, out.y + out.h - y))
         let work = grown(band, reach).intersect(extent)
-        let buf = layer_pixels(from, work)
+        let buf = layer_pixels(from, from.image, work)
         run_filter(f, mut buf, work)
         ed.put_filtered(i, buf, work, band)
         y = y + rows
@@ -352,7 +352,7 @@ fn Editor.room_for(ed: Editor, i: u64, out: Rect) -> (Image, Rect) {
     let b = ed.doc.layers[i].bounds()
     let u = b.union(out)
     let part = Rect.new(u.x - b.x, u.y - b.y, u.w, u.h)
-    (if u == out { Image.new(u.w, u.h) } else { ed.doc.layers[i].image.cropped(part) }, u)
+    (if u == out { Image.new(u.w, u.h) } else { ed.doc.picture(ed.doc.layers[i]).cropped(part) }, u)
 }
 
 fn Editor.put_filtered_image(mut ed: Editor, i: u64, move im: Image, at: Rect) {
@@ -366,7 +366,7 @@ fn Editor.put_filtered_image(mut ed: Editor, i: u64, move im: Image, at: Rect) {
 fn Editor.convolve_layer(mut ed: Editor, i: u64, f: Filter, out: Rect, extent: Rect, kernel: Vec<f32>) {
     let (im, at) = ed.room_for(i, out)
     let l: view Layer = ed.doc.layers[i]
-    convolve_area(l.image, l.x, l.y, grown(out, f.reach()).intersect(extent), out, kernel, mut im, at.x, at.y)
+    convolve_area(ed.doc.picture(l), l.x, l.y, grown(out, f.reach()).intersect(extent), out, kernel, mut im, at.x, at.y)
     ed.begin(f.name())
     ed.put_filtered_image(i, move im, at)
 }

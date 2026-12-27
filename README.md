@@ -2,7 +2,7 @@
 
 # Photobleed
 
-Photobleed is a native Linux image editor and command-line tool written in [Blood](https://github.com/anomalyco/blood). The desktop and the command line share the same layer compositor, editing engine and file codecs. GTK 3 handles windows, input and dialogs. Cairo and Pango draw the desktop and rasterize text. The executable runs without PhotoCraft, Rust, a browser or another editor.
+Photobleed is a native Linux image editor and command-line tool written in [Blood](https://github.com/anomalyco/blood). The desktop and the command line share the same layer compositor, editing engine and file codecs. GTK 3 handles windows, input and dialogs. Cairo and Pango draw the desktop and rasterize text. Photobleed runs without PhotoCraft, Rust, a browser or another editor.
 
 This is a partial port of [PhotoCraft main at 0766dece](https://github.com/storytold/photocraft/tree/0766dece52dc6cc62ffd9a490051f65dd1bbe72a). The workspace reports version 0.24.6. The published v0.24.6 binary used to generate comparison files differs from that revision, including its Vibrance calculation.
 
@@ -17,9 +17,11 @@ build/photobleed
 build/photobleed photo.png
 ```
 
-The build script checks `~/.blood/bin`, `~/.blood/zig-0.15.2/ziglang` and the current search path. It uses Zig as the C linker driver and creates local library links in `build/lib` when `ldconfig` is available. You can set `BLOOD_CC` to another compatible driver. The lockfile pins Blood's ZIP and XML packages. Once built, the executable needs the shared libraries. Only the desktop needs a display.
+The build script checks `~/.blood/bin`, `~/.blood/zig-0.15.2/ziglang` and the current search path. It uses Zig as the C linker driver and creates local library links in `build/lib` when `ldconfig` is available. You can set `BLOOD_CC` to another compatible driver. The lockfile pins Blood's ZIP and XML packages. Only the desktop needs a display.
 
-For command-line use alone, run `scripts/blood.sh cli` with the supplied Zig driver. It builds `build/photobleed-cli` without GTK, GDK, Cairo or Pango. It still uses GdkPixbuf, GLib, GIO, GObject, WebP and libdeflate. Both executables run the same commands and use the same file formats.
+Keep `build/photobleed` and `build/photobleed-desktop` together in the same trusted directory. The first runs all command-line jobs itself. For a graphical session it uses Linux's `/proc/self/exe` to find the native desktop program beside it, even when you start through a symlink. Use `build/photobleed -- FILE` for names that begin with a dash or match a command. If you copy only `photobleed`, commands still work and the desktop reports the missing program. You can also launch `build/photobleed-desktop` directly. The default build with the supplied Zig driver avoids loading GTK, GDK, Cairo and Pango for command-line jobs.
+
+For command-line use alone, run `scripts/blood.sh cli` with the supplied Zig driver. It builds `build/photobleed-cli` without GTK, GDK, Cairo or Pango. It still uses GdkPixbuf, GLib, GIO, GObject, WebP and libdeflate. `photobleed-cli` and `photobleed` run the same commands and use the same file formats.
 
 ## Edit an image
 
@@ -40,6 +42,8 @@ Launch without arguments for a 960 × 640 white background and a transparent dra
 | Zoom and pan | Scroll over the image to zoom around the pointer. Hold Space and drag to pan. Ctrl+0 fits, Ctrl+1 shows actual pixels. |
 
 The Layers panel controls visibility, locks, blend mode, opacity and order. The Layer menu also creates groups, clipping masks and adjustment layers. **Replace adjustment** changes an adjustment layer while keeping its name, mask and stack position. Use **Image** for dimensions, canvas rotation and direct color adjustments. **Filter** includes blur, median, sharpening, high pass, noise, mosaic, edge detection and emboss.
+
+Ctrl+J creates an independent layer. The two layers initially share the pixel buffer, while each gets its own mask immediately. Moving or hiding a duplicate does not copy its pixels. Invert on a new duplicate writes the result to a separate buffer. Painting can require a full copy first. Changing or deleting the original can also copy its pixels for the remaining duplicates. The first edit and Undo on a duplicate can redraw the full canvas. Saved files contain the pixels of each layer.
 
 Click a mask badge to target the mask. Brush and Eraser edit the mask. Choose **Mask > Paint pixels** before using pixel edits such as Fill, Cut, Gradient or Invert. Moving a layer carries its mask beyond the canvas edge. A transform or flip with a selection affects the selected pixels and the corresponding part of the mask. The Reveal All and Hide All commands replace the layer mask and keep the selection.
 
@@ -122,15 +126,15 @@ python3 scripts/smoke.py
 
 The command test checks for 103 unique command IDs. It runs each on a fresh 23 × 19 canvas with the necessary setup, then checks the response and PNG structure. These checks cover dispatch and rendering. They do not compare every command's pixels or test every parameter.
 
-The graphical test starts its own Xvfb server and uses Python 3, libX11 and libXtst. Set `XVFB` to a custom Xvfb path if needed. The test paints, undoes, redoes, toggles a layer, draws a rectangle, uses the Image menu, cancels a close with unsaved edits, saves through GTK, reopens the project and checks an exported PNG pixel. Set `SMOKE_CAPTURE=build/screens` to save screenshots with ImageMagick.
+The graphical test starts its own Xvfb server and uses Python 3, libX11 and libXtst. Set `XVFB` to a custom Xvfb path if needed. The test checks missing and mislinked desktop programs, starts through a symlink, reopens a file with spaces and a leading dash, paints, undoes, redoes, toggles a layer, draws a rectangle, uses the Image menu, cancels a close with unsaved edits, saves through GTK, reopens the project and checks an exported PNG pixel. Set `SMOKE_CAPTURE=build/screens` to save screenshots with ImageMagick.
 
 ## CPU benchmarks
 
-![On a 1080p PNG, Photobleed ran Invert 2.37 times as fast as PhotoCraft, brightness and rotation 3.73 times as fast, and nine adjustments 4.09 times as fast.](benchmarks/photobleed-vs-photocraft.png)
+![On a 1080p PNG, Photobleed ran Invert 1.96 times as fast as PhotoCraft, brightness and rotation 3.50 times as fast, and nine adjustments 3.20 times as fast.](benchmarks/photobleed-vs-photocraft.png)
 
-The table compares the combined executable with the published PhotoCraft 0.24.6 CLI. The standalone command-line build measured 2.30× to 4.07× on the same jobs. Restricting both programs to one logical CPU gave the combined executable a larger advantage of 5.24× to 9.30×.
+The table compares the default Photobleed executable with the published PhotoCraft 0.24.6 CLI. Each job starts a process, opens a 1920 × 1080 PNG, edits it and saves a PNG. With both programs restricted to one logical CPU, Photobleed ran these jobs 5.16 to 9.40 times as fast. Photobleed's default PNG exports of the two unedited images were 5.2% and 16.2% larger.
 
-At default settings PhotoCraft duplicated a layer faster and printed help sooner than the combined executable. Its Undo and Redo times were lower on the generated texture, though all four medians were below 0.2 ms. Photobleed's PNG exports of the two unedited images were 5.2% and 16.2% larger. These measurements cover CPU commands on one machine. Desktop responsiveness and other formats remain unmeasured.
+At default settings both programs took about 6.4 ms to print help. PhotoCraft printed help slightly sooner in the seven rounds on one CPU and in the second image run. In a running session on the generated texture, Photobleed duplicated a layer in 0.027 ms and PhotoCraft took 0.058 ms. Undo and Redo took under 0.15 ms at the median for both programs. In the standalone CLI run, PhotoCraft took 0.040 ms for Redo and Photobleed took 0.093 ms. These times include communication over pipes and vary with scheduling. The [history tests](benchmarks/README.md#warm-history-and-editing-a-duplicate) measure repeated requests and the first edit on a duplicate. These results cover CPU commands on one machine. We did not measure desktop responsiveness or other formats.
 
 See the [measured results and raw samples](benchmarks/README.md) for all operations, ranges and pixel checks. A [separate CPU diagnostic](benchmarks/README.md#cpu-use-during-a-fresh-invert-job) compares default settings, thread environment limits and CPU affinity.
 
@@ -139,17 +143,21 @@ Use Python 3.10 or later with Pillow 9.1 or later and a local PhotoCraft 0.24.6 
 ```sh
 python3 scripts/benchmark.py --photocraft /path/to/photocraft-cli --stock --report build/stock.json
 python3 scripts/benchmark.py --photocraft /path/to/photocraft-cli --cpu 2 --report build/single.json
+python3 scripts/benchmark.py --photocraft /path/to/photocraft-cli --history --stock --report build/history-stock.json
+python3 scripts/benchmark.py --photocraft /path/to/photocraft-cli --history --cpu 2 --report build/history-single.json
 ```
 
 By default both programs use the first available logical CPU, one thread and the same generated 1920 × 1080 RGB texture. Use `--cpu 2` to choose the CPU, `--stock` to inherit the available CPUs and runtime thread defaults, or `--input photo.png` to test an existing PNG. Use `--photobleed PATH` to compare another build. Select distinct report paths for separate runs.
 
-With `--stock`, both programs can use multiple CPUs. Photobleed runs the pixel edits on one thread with SIMD instructions. Its PNG encoder checks the process's CPU affinity and can use up to eight threads for 1 to 32 MiB of filtered data. Setting `BLOOD_THREADS` alone does not limit those workers. Restricting the process to one logical CPU selects serial compression. The default benchmark uses the combined desktop and command-line executable.
+With `--stock`, both programs can use multiple CPUs. Photobleed runs the pixel edits on one thread with SIMD instructions. Its PNG encoder checks the process's CPU affinity and can use up to eight threads for 1 to 32 MiB of filtered data. Setting `BLOOD_THREADS` alone does not limit those workers. Restricting the process to one logical CPU selects serial compression. The default benchmark runs `build/photobleed`.
 
 The script validates outputs, warms both programs once, then alternates their order for seven rounds. The JSON report includes the binary and input hashes, CPU, temporary filesystem, commands, parameters, raw samples in milliseconds, PNG sizes, validation results, ranges and medians. A ratio above 1 means Photobleed took less time. Read each workload separately.
 
 - `serve` measures a request and its reply in a persistent process. Each edit starts on the same image. The script undoes each edit before the next one and times Undo and Redo after Invert. It checks the redo against the original inversion. Export saves the restored image to disk.
 - `cli.help` starts a process, prints help and exits. The other `cli` cases include process startup, decoding, edits and PNG export. They use fresh processes and warm filesystem caches.
 - The script compares decoded RGBA channels outside the timed runs. It requires exact equality except for the radius 3 Gaussian blur, which allows one level per 8-bit channel for rounding. It checks restored pixels against the input and verifies that duplication creates a second layer. A failed comparison invalidates the affected measurement.
+
+The separate `--history` run measures Duplicate followed by Invert on the new layer. It checks the layer count and decoded pixels for every pair. It also measures 2,000 cycles of Undo, Redo and Inspect after a warmup. These requests include the time for both processes to exchange a message over pipes.
 
 ## License
 

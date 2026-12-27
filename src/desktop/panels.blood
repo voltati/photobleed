@@ -68,8 +68,7 @@ priv fn eye(v: Canvas, x: i32, y: i32, visible: bool, hot: bool) needs { Graphic
 }
 
 // Sample at thumbnail resolution, independent of the full size of each layer.
-fn thumb(v: Canvas, l: engine.Layer, x: i32, y: i32) needs { Graphics } {
-    let im: view engine.Image = l.image
+fn thumb(v: Canvas, l: engine.Layer, im: engine.Image, x: i32, y: i32) needs { Graphics } {
     if !l.is_pixel() || im.width == 0 || im.height == 0 {
         v.tile(x,y,38,28,INSET)
         v.caption(if l.is_group() { "Dir" } else { "fx" },x+9,y+6,25,LIGHT,true)
@@ -94,12 +93,12 @@ fn thumb(v: Canvas, l: engine.Layer, x: i32, y: i32) needs { Graphics } {
     Draw.restore(v.c)
 }
 
-priv fn layer_row(v: Canvas, mut u: Ui, l: engine.Layer, selected: bool, background: bool, x: i32, y: i32) needs { Graphics } {
+priv fn layer_row(v: Canvas, mut u: Ui, l: engine.Layer, im: engine.Image, selected: bool, background: bool, x: i32, y: i32) needs { Graphics } {
     let hot = u.hit(engine.Rect.new(x,y,SIDE,46),.Layer(l.id),l.name)
     if selected || hot { v.box(x,y,SIDE,46,if selected { ACTIVE } else { HOVER }) }
     if selected { v.box(x,y,3,46,BLUE) }
     eye(v,x+12,y+18,l.visible,u.hit(engine.Rect.new(x+3,y,31,46),.Eye(l.id),"Toggle visibility"))
-    thumb(v,l,x+39,y+9)
+    thumb(v,l,im,x+39,y+9)
     let mark = if l.clipped { "↳ " } else if l.parent != 0 { "   " } else { "" }
     v.caption("$mark${l.name}",x+86,y+15,if l.mask.is_some() { 96 } else { 128 },if l.visible { TEXT } else { MUTED },selected)
     if l.mask.is_some() {
@@ -158,7 +157,7 @@ fn layers(v: Canvas, mut u: Ui, doc: engine.Document, labels: [str], position: u
             let at = (u.scroll+i).to_u64()
             if at >= count { break }
             let k = count-at-1
-            layer_row(v,mut u,doc.layers[k],doc.layers[k].id == doc.active,doc.is_background(doc.layers[k].id),x,start+i*row)
+            layer_row(v,mut u,doc.layers[k],doc.picture(doc.layers[k]),doc.layers[k].id == doc.active,doc.is_background(doc.layers[k].id),x,start+i*row)
         }
         action(v,mut u,x+8,bottom+8,59,"+ New","New layer",false)
         action(v,mut u,x+71,bottom+8,52,"Mask","Add mask",false)

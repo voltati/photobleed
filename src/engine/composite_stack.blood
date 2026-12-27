@@ -11,14 +11,14 @@ pub fn Document.has_opaque_flat_layer(d: Document) -> bool {
     let l: view Layer = d.layers[0]
     if !l.visible || !l.is_pixel() || l.parent != 0 || l.clipped || l.mask is .Some(_) { return false }
     if l.opacity != 1.0 || l.fill != 1.0 || l.blend != .Normal || l.bounds() != d.rect() { return false }
-    l.image.pixels.len() == d.width.to_u64() * d.height.to_u64() * 4 && opaque_under(l, d.rect())
+    d.picture(l).pixels.len() == d.width.to_u64() * d.height.to_u64() * 4 && opaque_under(d, l, d.rect())
 }
 
 /// Check only the pixels that need to be opaque before doing any blend work.
 /// A transparent pixel in the last row then costs one scan, never a second blend.
-priv fn opaque_under(base: Layer, area: Rect) -> bool {
+priv fn opaque_under(d: Document, base: Layer, area: Rect) -> bool {
     if area.intersect(base.bounds()) != area { return false }
-    let bytes = base.image.pixels.view_of()
+    let bytes = d.picture(base).pixels.view_of()
     let alpha = std.simd.u32x8.splat(0xff000000)
     for y in area.y..area.y + area.h {
         let i = ((y - base.y).to_u64() * base.image.width.to_u64() + (area.x - base.x).to_u64()) * 4
@@ -42,6 +42,8 @@ priv fn draw_stack(d: Document, first: u64, r: Rect, part: Rect, mut out: Image)
     if part.w < 8 || base.blend == BlendMode.Dissolve || base.opacity < 1.0 || base.fill < 1.0 { return false }
     if base.mask_enabled && base.mask is .Some(_) { return false }
     let layers: Vec<u64> = []
+    // Where the pixels of each are.
+    let holders: Vec<u64> = []
     for i in first + 1..d.layers.len() {
         let l: view Layer = d.layers[i]
         if l.parent != 0 || !l.visible || !(l.opacity > 0.0) { continue }
@@ -53,8 +55,9 @@ priv fn draw_stack(d: Document, first: u64, r: Rect, part: Rect, mut out: Image)
             if part.x + part.w > m.width || part.y + part.h > m.height { return false }
         }
         layers.push(i)
+        holders.push(d.holder(i))
     }
-    if !opaque_under(base, part) { return false }
+    if !opaque_under(d, base, part) { return false }
     let dst = out.pixels.view_of_mut()
     let full = std.simd.u32x8.splat(0xff000000)
     for y in part.y..part.y + part.h {
@@ -62,20 +65,20 @@ priv fn draw_stack(d: Document, first: u64, r: Rect, part: Rect, mut out: Image)
         while x < part.x + part.w {
             // Overlap the last block on odd widths. Inputs never alias the result.
             x = std.num.min(x, part.x + part.w - 8)
-            let bottom = stack_pixels(base, x, y)
+            let bottom = stack_pixels(base, d.picture(base), x, y)
             let red = channel8(bottom, 0)
             let green = channel8(bottom, 8)
             let blue = channel8(bottom, 16)
-            for i in layers {
-                let l: view Layer = d.layers[i]
+            for k in 0..layers.len() {
+                let l: view Layer = d.layers[layers[k]]
                 if x + 8 <= l.x || y < l.y || x - l.x >= l.image.width || y - l.y >= l.image.height { continue }
-                let s = stack_pixels(l, x, y)
+                let s = stack_pixels(l, d.layers[holders[k]].image, x, y)
                 if ((s & full) != std.simd.u32x8.splat(0)).bitmask() == 0 { continue }
-                let k = std.simd.f32x8.splat(unit_or(l.opacity, 1.0))
+                let strength = std.simd.f32x8.splat(unit_or(l.opacity, 1.0))
                 if l.mask_enabled && l.mask is .Some(m) {
-                    k = k * mask8(m.data.view_of(), y.to_u64() * m.width.to_u64() + x.to_u64())
+                    strength = strength * mask8(m.data.view_of(), y.to_u64() * m.width.to_u64() + x.to_u64())
                 }
-                let a = channel8(s, 24) * (k * std.simd.f32x8.splat(unit_or(l.fill, 1.0)))
+                let a = channel8(s, 24) * (strength * std.simd.f32x8.splat(unit_or(l.fill, 1.0)))
                 red = composite_mix8(red, s, a, l.blend, 0)
                 green = composite_mix8(green, s, a, l.blend, 8)
                 blue = composite_mix8(blue, s, a, l.blend, 16)
@@ -90,8 +93,8 @@ priv fn draw_stack(d: Document, first: u64, r: Rect, part: Rect, mut out: Image)
 }
 
 /// A row known to overlap a layer. Pad the left and right edges with clear pixels.
-priv fn stack_pixels(l: Layer, x: i32, y: i32) -> simd<u32, 8> {
-    let bytes = l.image.pixels.view_of()
+priv fn stack_pixels(l: Layer, im: Image, x: i32, y: i32) -> simd<u32, 8> {
+    let bytes = im.pixels.view_of()
     let start = (y - l.y).to_u64() * l.image.width.to_u64()
     let col = x - l.x
     if col >= 0 && col + 8 <= l.image.width {

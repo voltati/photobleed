@@ -1,0 +1,197 @@
+{
+  "time_utc": "2026-12-27T21:12:54Z",
+  "host": "Linux-7.3.10-300.fc45.x86_64-x86_64-with-glibc2.44",
+  "cpu_model": "Intel(R) Core(TM) 7 240H",
+  "temporary_storage": {
+    "parent": "$HOME/.cache",
+    "filesystem": "btrfs"
+  },
+  "load": [
+    7.3681640625,
+    8.64990234375,
+    8.46923828125
+  ],
+  "pillow": "12.3.0",
+  "python": "3.15.3",
+  "cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "stock": true,
+  "threads": {
+    "RAYON_NUM_THREADS": null,
+    "BLOOD_THREADS": null,
+    "OMP_NUM_THREADS": null,
+    "OPENBLAS_NUM_THREADS": null,
+    "MKL_NUM_THREADS": null,
+    "BLOOD_JOBS": null,
+    "BLOOD_JOBSERVER_SLOTS": null
+  },
+  "binaries": {
+    "photobleed": {
+      "bytes": 2121920,
+      "sha256": "5ae4f5e314335c054d7cb5ae48399b53ac63ec10b4afe00165ff4cb92c3cb994"
+    },
+    "photocraft": {
+      "bytes": 134417048,
+      "sha256": "52b56b9ada552586711301e921ba45e5190b186b1c1097b86a9c98bb8e221755"
+    }
+  },
+  "input": {
+    "bytes": 2474351,
+    "sha256": "7e6e66e2cfaa29919aac1705c6dfc5ff2c012a24326481ee7104777883fbf1c2",
+    "size": [
+      1920,
+      1080
+    ],
+    "seed": 761096
+  },
+  "warmups": 1,
+  "round_count": 7,
+  "history": {
+    "photobleed": {
+      "duplicate_edit_ms": [
+        {
+          "duplicate": 0.098256,
+          "invert": 3.118908,
+          "total": 3.217164
+        },
+        {
+          "duplicate": 0.095865,
+          "invert": 3.611528,
+          "total": 3.7073929999999997
+        },
+        {
+          "duplicate": 0.186798,
+          "invert": 2.012655,
+          "total": 2.199453
+        },
+        {
+          "duplicate": 0.056345,
+          "invert": 1.575054,
+          "total": 1.631399
+        },
+        {
+          "duplicate": 0.09475,
+          "invert": 1.830836,
+          "total": 1.925586
+        },
+        {
+          "duplicate": 0.079906,
+          "invert": 1.221417,
+          "total": 1.301323
+        },
+        {
+          "duplicate": 0.037709,
+          "invert": 1.447361,
+          "total": 1.48507
+        }
+      ],
+      "warm_us": {
+        "undo": {
+          "count": 2000,
+          "min": 5.537,
+          "p10": 6.150899999999999,
+          "median": 6.788499999999999,
+          "p90": 9.075199999999999,
+          "max": 156.20600000000002
+        },
+        "redo": {
+          "count": 2000,
+          "min": 5.561,
+          "p10": 6.1399,
+          "median": 6.7775,
+          "p90": 8.983,
+          "max": 129.863
+        },
+        "inspect": {
+          "count": 2000,
+          "min": 5.8180000000000005,
+          "p10": 6.4069,
+          "median": 7.122,
+          "p90": 9.5323,
+          "max": 100.009
+        }
+      }
+    },
+    "photocraft": {
+      "duplicate_edit_ms": [
+        {
+          "duplicate": 1.362455,
+          "invert": 37.376408,
+          "total": 38.738862999999995
+        },
+        {
+          "duplicate": 0.573335,
+          "invert": 45.363415,
+          "total": 45.93675
+        },
+        {
+          "duplicate": 0.770571,
+          "invert": 22.537566,
+          "total": 23.308137000000002
+        },
+        {
+          "duplicate": 1.006318,
+          "invert": 29.323984,
+          "total": 30.330302
+        },
+        {
+          "duplicate": 0.692292,
+          "invert": 18.578665,
+          "total": 19.270957
+        },
+        {
+          "duplicate": 0.685863,
+          "invert": 14.332409,
+          "total": 15.018272
+        },
+        {
+          "duplicate": 0.464638,
+          "invert": 12.988798,
+          "total": 13.453436
+        }
+      ],
+      "warm_us": {
+        "undo": {
+          "count": 2000,
+          "min": 14.514000000000001,
+          "p10": 15.5548,
+          "median": 17.729000000000003,
+          "p90": 27.5392,
+          "max": 257.069
+        },
+        "redo": {
+          "count": 2000,
+          "min": 11.516,
+          "p10": 12.1919,
+          "median": 13.7015,
+          "p90": 18.9211,
+          "max": 525.168
+        },
+        "inspect": {
+          "count": 2000,
+          "min": 165.039,
+          "p10": 175.94599999999997,
+          "median": 202.74,
+          "p90": 282.9952,
+          "max": 626.644
+        }
+      }
+    }
+  }
+}

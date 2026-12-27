@@ -79,8 +79,8 @@ priv fn document_png(doc: photobleed.engine.Document, quality: i32) -> Vec<u8> n
         let l: view photobleed.engine.Layer = doc.layers[0]
         // RGB opens as a protected Background. Keep an ordinary opaque layer
         // editable on reopen by retaining its alpha channel.
-        if doc.is_background(l.id) { return encode_png_background(l.image.pixels, doc.width, doc.height)? }
-        return encode_png(l.image.pixels, doc.width, doc.height)?
+        if doc.is_background(l.id) { return encode_png_background(doc.picture(l).pixels, doc.width, doc.height)? }
+        return encode_png(doc.picture(l).pixels, doc.width, doc.height)?
     }
     write_raster(move doc.composite(), "png", quality)?
 }

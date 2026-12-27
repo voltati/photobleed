@@ -15,7 +15,11 @@ if command -v ldconfig >/dev/null; then
     done
     export LIBRARY_PATH="$PWD/build/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 fi
-if [[ $# == 0 ]]; then set -- build photobleed.main -o build/photobleed; fi
+if [[ $# == 0 ]]; then
+    blood build photobleed.desktop.main -o build/photobleed-desktop
+    export PHOTOBLEED_CLI=1
+    set -- build photobleed.main -o build/photobleed
+fi
 if [[ $# == 1 && $1 == cli ]]; then
     export PHOTOBLEED_CLI=1
     set -- build photobleed.headless.main -o build/photobleed-cli

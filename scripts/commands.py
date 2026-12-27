@@ -80,10 +80,23 @@ def check(request, reply):
         assert data.startswith(b"\x89PNG\r\n\x1a\n") and data[-8:-4] == b"IEND"
 
 
+def framing(exe, env):
+    # Force a request to span several 16 KiB reads, reject one line over
+    # the 1 MiB limit, then accept the next request even without a final LF.
+    frame = b'{"id":42,"method":"methods"}'
+    stream = b" \r\n" + b" " * 65536 + frame + b"\n" + b"x" * 1048577 + b"\n" + frame
+    result = subprocess.run([exe, "serve"], env=env, input=stream, timeout=15,
+                            check=True, stdout=subprocess.PIPE)
+    first, error, last = map(json.loads, result.stdout.splitlines())
+    assert first["ok"] and first["id"] == 42 and first == last
+    assert error["id"] is None and not error["ok"] and "1 MiB" in error["error"]
+
+
 def main(exe):
     env = os.environ.copy()
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
+    framing(exe, env)
     specs = json.loads(subprocess.check_output([exe, "commands", "--json"], env=env))
     names = [spec["id"] for spec in specs]
     assert len(names) == len(set(names)) == EXPECTED_COUNT, names

@@ -101,10 +101,10 @@ priv fn check(doc: photobleed.engine.Document) fails { Error } {
     }
     for l in doc.layers {
         if l.parent != 0 && groups.lookup(l.parent) != .Some(true) { fail invalid("a layer is inside something that is not a group") }
-        if l.image.width < 0 || l.image.height < 0 || l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 {
+        if l.image.width < 0 || l.image.height < 0 || doc.picture(l).pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 {
             fail invalid("a layer's pixels do not match its size")
         }
-        if l.image.pixels.len() > 0 && !photobleed.engine.valid_size(l.image.width, l.image.height) { fail invalid("a layer is too large") }
+        if doc.picture(l).pixels.len() > 0 && !photobleed.engine.valid_size(l.image.width, l.image.height) { fail invalid("a layer is too large") }
         if l.x.to_i64().abs() > 40000000 || l.y.to_i64().abs() > 40000000 { fail invalid("a layer is too far from the canvas") }
         if l.mask is .Some(m) { check_mask(m, doc)? }
     }
@@ -191,7 +191,7 @@ priv fn write_layers(mut w: std.json.Writer, doc: photobleed.engine.Document, pa
             .Pixel => {
                 w.field_str("kind", "raster")
                 w.key("surface")
-                write_raster(mut w, l, mut tiles)
+                write_raster(mut w, l, doc.picture(l), mut tiles)
             },
             .Group => {
                 w.field_str("kind", "group")
@@ -258,14 +258,14 @@ priv fn write_tile(mut w: std.json.Writer, tx: i32, ty: i32, hash: str) {
     w.end_object()
 }
 
-priv fn write_raster(mut w: std.json.Writer, l: photobleed.engine.Layer, mut tiles: Tiles) {
+priv fn write_raster(mut w: std.json.Writer, l: photobleed.engine.Layer, im: photobleed.engine.Image, mut tiles: Tiles) {
     open_surface(mut w, "Rgb", true, CLEAR)
     let area = l.bounds()
     if !area.is_empty() {
         // `>>` rounds towards minus infinity, so tiles left of the canvas get negative places.
         for ty in (area.y >> 8)..((area.y + area.h - 1) >> 8) + 1 {
             for tx in (area.x >> 8)..((area.x + area.w - 1) >> 8) + 1 {
-                let samples = cut(l.image.pixels, area, tx, ty, 4, 0)
+                let samples = cut(im.pixels, area, tx, ty, 4, 0)
                 if !all_zero(samples) { write_tile(mut w, tx, ty, tiles.add(samples)) }
             }
         }

@@ -35,11 +35,10 @@ priv fn serve_reserve(s: ServeSession, width: i32, height: i32, previous: u64) -
     peak
 }
 
-priv fn serve_resize(s: ServeSession, step: Step) -> u64 fails { Problem } {
+priv fn serve_resize(s: ServeSession, id: str, p: std.json.Value) -> u64 fails { Problem } {
     let entry: view ServeDoc = s.docs[s.active]
     let d: view photobleed.engine.Document = entry.ed.doc
-    let p: view std.json.Value = step.params
-    let (w, h) = match step.id {
+    let (w, h) = match id {
         "image.imageSize" => resize_dimensions(d, p)?
         "image.canvasSize" => {
             let relative = boolean(p, "relative", false)?
@@ -110,15 +109,21 @@ priv fn serve_commands(s: ServeSession, p: std.json.Value) -> str fails { Proble
     std.json.encode(results)
 }
 
-fn serve_params(p: std.json.Value) -> std.json.Value fails { Problem } {
-    let params = p.get("params") ?? std.json.Value.Null
-    if params.is_null() { return object("{}")? }
+fn empty_params() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+// Params can include an entire batch or brush path. They live as long as
+// the request, and dispatch never retains them.
+fn serve_params(p: std.json.Value, empty: std.json.Value) -> view std.json.Value from { p, empty } fails { Problem } {
+    let params = p.get_view("params") ?? return empty
+    if params.is_null() { return empty }
     if !params.is_object() { fail .Invalid("params must be an object.") }
     params
 }
 
-priv fn serve_dispatch(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, step: Step) -> str fails { Problem } {
-    try { dispatch(mut ed, mut clipboard, step.id, step.params)? } catch {
+priv fn serve_dispatch(mut ed: photobleed.engine.Editor, mut clipboard: Option<photobleed.engine.Clip>, id: str, params: std.json.Value) -> str fails { Problem } {
+    try { dispatch(mut ed, mut clipboard, id, params)? } catch {
         Problem.Invalid(reason) | Problem.Usage(reason) => fail .Invalid(reason.clone())
         e => fail .Invalid(e.message())
     }
@@ -129,18 +134,18 @@ fn serve_execute(mut s: ServeSession, p: std.json.Value) -> str fails { Problem 
     let id = string(p, "command", "")?
     if id == "" { fail .Invalid("engine.execute needs command.") }
     if !boolean(p, "wait", true)? { fail .Invalid("Background jobs are unavailable. Use wait: true.") }
-    let params = serve_params(p)?
+    let empty = empty_params()
+    let params = serve_params(p, empty)?
     if id == "file.new" { return serve_new(mut s, params)? }
-    let step = Step { id: id.clone(), params: move params }
-    validate(step, s.registry)?
+    validate_command(id, params, s.registry)?
     if s.docs.len() == 0 { fail .Invalid("no document open") }
     let i = s.active
-    let peak = serve_resize(s, step)?
+    let peak = serve_resize(s, id, params)?
     // Editor revision counts repaints, including rollback. Only a completed
     // command advances the revision a client can inspect or save.
     let before = s.docs[i].ed.revision
     let dpi = s.docs[i].ed.doc.dpi
-    let result = serve_dispatch(mut s.docs[i].ed, mut s.clipboard, step)?
+    let result = serve_dispatch(mut s.docs[i].ed, mut s.clipboard, id, params)?
     if s.docs[i].ed.revision != before || s.docs[i].ed.doc.dpi != dpi { s.docs[i].revision += 1 }
     s.docs[i].peak = peak
     result

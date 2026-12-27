@@ -1,0 +1,32 @@
+namespace photobleed.formats
+
+test "a layer that shares its pixels is saved and exported as a copy would be" {
+    let base = photobleed.engine.Image.new(300, 40)
+    for y in 0i32..40 { for x in 0i32..300 { base.set(x, y, photobleed.engine.Rgba { r: (x % 251).to_u8(), g: (y * 5).to_u8(), b: 90, a: 255 }) } }
+    // Each layer as an Editor makes it, and with bytes of its own.
+    let ed = photobleed.engine.Editor.new(move photobleed.engine.Document.from_image("p", move base)?)
+    let first = ed.doc.active
+    let id = ed.duplicate_layer(first)?
+    ed.set_opacity(id, 0.5)?
+    ed.move_layer(id, 11, -3)?
+    ed.add_mask(id)?
+    assert ed.doc.layers[1].image.pixels.len() == 0
+    // The lowest layer is a sharer too, which the Background rules of the formats look at.
+    ed.duplicate_layer(first)?
+    ed.reorder_layer(first, 2)?
+    for lowest in [false, true] {
+        if lowest { ed.doc.layers[0].background = true }
+        let owned = photobleed.engine.Document { name: ed.doc.name.clone(), width: ed.doc.width, height: ed.doc.height, dpi: ed.doc.dpi, layers: [], active: ed.doc.active, selection: .None, next_id: ed.doc.next_id }
+        for l in ed.doc.layers {
+            let c = photobleed.engine.Layer.pixel(l.name, move ed.doc.picture(l).duplicate(), l.x, l.y)
+            c.id = l.id
+            c.background = l.background
+            c.opacity = l.opacity
+            if l.mask is .Some(m) { c.mask = .Some(move m.duplicate()) }
+            owned.layers.push(move c)
+        }
+        for ext in ["pbleed", "pcraft", "ora", "psd", "png", "jpg", "webp"] {
+            provide { Codec } { assert encode_bytes(ed.doc, ext, 90)? == encode_bytes(owned, ext, 90)? }
+        }
+    }
+}

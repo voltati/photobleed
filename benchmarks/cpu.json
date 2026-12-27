@@ -1,8 +1,8 @@
 {
   "binaries": {
     "photobleed": {
-      "bytes": 2240128,
-      "sha256": "f096dcee4e45fcba09fae36fe533ec3c41304415900252ff0f0db138cb17a57d"
+      "bytes": 2121920,
+      "sha256": "5ae4f5e314335c054d7cb5ae48399b53ac63ec10b4afe00165ff4cb92c3cb994"
     },
     "photocraft": {
       "bytes": 134417048,
@@ -55,29 +55,29 @@
       "settings": "Pinned to CPU 2",
       "launches": [
         {
-          "wall_ms": 67.52,
-          "cpu_ms": 61.458,
-          "average_logical_cpus": 0.91
+          "wall_ms": 93.781,
+          "cpu_ms": 67.722,
+          "average_logical_cpus": 0.722
         },
         {
-          "wall_ms": 76.271,
-          "cpu_ms": 60.721,
-          "average_logical_cpus": 0.796
+          "wall_ms": 82.16,
+          "cpu_ms": 66.613,
+          "average_logical_cpus": 0.811
         },
         {
-          "wall_ms": 71.769,
-          "cpu_ms": 66.416,
-          "average_logical_cpus": 0.925
+          "wall_ms": 132.406,
+          "cpu_ms": 123.704,
+          "average_logical_cpus": 0.934
         },
         {
-          "wall_ms": 66.064,
-          "cpu_ms": 60.906,
-          "average_logical_cpus": 0.922
+          "wall_ms": 94.033,
+          "cpu_ms": 76.652,
+          "average_logical_cpus": 0.815
         },
         {
-          "wall_ms": 89.161,
-          "cpu_ms": 66.958,
-          "average_logical_cpus": 0.751
+          "wall_ms": 79.705,
+          "cpu_ms": 59.068,
+          "average_logical_cpus": 0.741
         }
       ]
     },
@@ -86,29 +86,29 @@
       "settings": "Default, 16 CPUs",
       "launches": [
         {
-          "wall_ms": 52.439,
-          "cpu_ms": 99.167,
-          "average_logical_cpus": 1.891
+          "wall_ms": 81.225,
+          "cpu_ms": 118.035,
+          "average_logical_cpus": 1.453
         },
         {
-          "wall_ms": 57.263,
-          "cpu_ms": 101.681,
-          "average_logical_cpus": 1.776
+          "wall_ms": 95.997,
+          "cpu_ms": 189.447,
+          "average_logical_cpus": 1.973
         },
         {
-          "wall_ms": 52.848,
-          "cpu_ms": 97.226,
-          "average_logical_cpus": 1.84
+          "wall_ms": 96.871,
+          "cpu_ms": 175.692,
+          "average_logical_cpus": 1.814
         },
         {
-          "wall_ms": 51.596,
-          "cpu_ms": 92.364,
-          "average_logical_cpus": 1.79
+          "wall_ms": 76.722,
+          "cpu_ms": 130.809,
+          "average_logical_cpus": 1.705
         },
         {
-          "wall_ms": 52.767,
-          "cpu_ms": 97.493,
-          "average_logical_cpus": 1.848
+          "wall_ms": 57.027,
+          "cpu_ms": 104.382,
+          "average_logical_cpus": 1.83
         }
       ]
     },
@@ -117,29 +117,29 @@
       "settings": "Environment limits, 16 CPUs",
       "launches": [
         {
-          "wall_ms": 65.638,
-          "cpu_ms": 97.327,
-          "average_logical_cpus": 1.483
+          "wall_ms": 71.819,
+          "cpu_ms": 95.543,
+          "average_logical_cpus": 1.33
         },
         {
-          "wall_ms": 51.013,
-          "cpu_ms": 94.584,
-          "average_logical_cpus": 1.854
+          "wall_ms": 145.15,
+          "cpu_ms": 248.95,
+          "average_logical_cpus": 1.715
         },
         {
-          "wall_ms": 58.317,
-          "cpu_ms": 119.292,
-          "average_logical_cpus": 2.046
+          "wall_ms": 91.912,
+          "cpu_ms": 181.008,
+          "average_logical_cpus": 1.969
         },
         {
-          "wall_ms": 59.001,
-          "cpu_ms": 104.44,
-          "average_logical_cpus": 1.77
+          "wall_ms": 60.096,
+          "cpu_ms": 112.097,
+          "average_logical_cpus": 1.865
         },
         {
-          "wall_ms": 50.914,
-          "cpu_ms": 93.957,
-          "average_logical_cpus": 1.845
+          "wall_ms": 55.997,
+          "cpu_ms": 92.355,
+          "average_logical_cpus": 1.649
         }
       ]
     },
@@ -148,29 +148,29 @@
       "settings": "Pinned to CPU 2",
       "launches": [
         {
-          "wall_ms": 392.658,
-          "cpu_ms": 375.782,
+          "wall_ms": 477.103,
+          "cpu_ms": 456.77,
           "average_logical_cpus": 0.957
         },
         {
-          "wall_ms": 391.321,
-          "cpu_ms": 371.875,
+          "wall_ms": 494.733,
+          "cpu_ms": 477.661,
+          "average_logical_cpus": 0.965
+        },
+        {
+          "wall_ms": 866.723,
+          "cpu_ms": 843.054,
+          "average_logical_cpus": 0.973
+        },
+        {
+          "wall_ms": 539.388,
+          "cpu_ms": 532.108,
+          "average_logical_cpus": 0.987
+        },
+        {
+          "wall_ms": 389.88,
+          "cpu_ms": 370.524,
           "average_logical_cpus": 0.95
-        },
-        {
-          "wall_ms": 462.888,
-          "cpu_ms": 444.734,
-          "average_logical_cpus": 0.961
-        },
-        {
-          "wall_ms": 371.307,
-          "cpu_ms": 349.853,
-          "average_logical_cpus": 0.942
-        },
-        {
-          "wall_ms": 447.215,
-          "cpu_ms": 425.935,
-          "average_logical_cpus": 0.952
         }
       ]
     },
@@ -179,29 +179,29 @@
       "settings": "Default, 16 CPUs",
       "launches": [
         {
-          "wall_ms": 142.476,
-          "cpu_ms": 706.907,
-          "average_logical_cpus": 4.962
+          "wall_ms": 157.943,
+          "cpu_ms": 723.581,
+          "average_logical_cpus": 4.581
         },
         {
-          "wall_ms": 121.466,
-          "cpu_ms": 564.621,
-          "average_logical_cpus": 4.648
+          "wall_ms": 144.485,
+          "cpu_ms": 708.175,
+          "average_logical_cpus": 4.901
         },
         {
-          "wall_ms": 160.131,
-          "cpu_ms": 713.069,
-          "average_logical_cpus": 4.453
+          "wall_ms": 122.244,
+          "cpu_ms": 603.095,
+          "average_logical_cpus": 4.934
         },
         {
-          "wall_ms": 175.68,
-          "cpu_ms": 896.81,
-          "average_logical_cpus": 5.105
+          "wall_ms": 259.887,
+          "cpu_ms": 1218.91,
+          "average_logical_cpus": 4.69
         },
         {
-          "wall_ms": 147.904,
-          "cpu_ms": 602.009,
-          "average_logical_cpus": 4.07
+          "wall_ms": 154.78,
+          "cpu_ms": 685.281,
+          "average_logical_cpus": 4.427
         }
       ]
     },
@@ -210,29 +210,29 @@
       "settings": "Environment limits, 16 CPUs",
       "launches": [
         {
-          "wall_ms": 198.993,
-          "cpu_ms": 509.798,
-          "average_logical_cpus": 2.562
+          "wall_ms": 203.29,
+          "cpu_ms": 519.839,
+          "average_logical_cpus": 2.557
         },
         {
-          "wall_ms": 186.571,
-          "cpu_ms": 492.053,
-          "average_logical_cpus": 2.637
+          "wall_ms": 184.092,
+          "cpu_ms": 535.443,
+          "average_logical_cpus": 2.909
         },
         {
-          "wall_ms": 191.022,
-          "cpu_ms": 470.572,
-          "average_logical_cpus": 2.463
+          "wall_ms": 344.32,
+          "cpu_ms": 935.438,
+          "average_logical_cpus": 2.717
         },
         {
-          "wall_ms": 192.72,
-          "cpu_ms": 500.922,
-          "average_logical_cpus": 2.599
+          "wall_ms": 258.51,
+          "cpu_ms": 733.656,
+          "average_logical_cpus": 2.838
         },
         {
-          "wall_ms": 184.584,
-          "cpu_ms": 775.243,
-          "average_logical_cpus": 4.2
+          "wall_ms": 179.027,
+          "cpu_ms": 509.657,
+          "average_logical_cpus": 2.847
         }
       ]
     }

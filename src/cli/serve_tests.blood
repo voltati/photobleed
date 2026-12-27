@@ -94,29 +94,45 @@ test "serve reads several lines, discards excess bytes and accepts a final unter
 
 priv fn serve_cleanup(path: str) needs { std.os.Libc } { let _ = try std.os.remove_all(path) }
 
+@target(os: "linux")
 test "serve saves new files only and refuses symbolic links even inside the root" {
-    if std.os.linux() {
-        provide { std.os.Libc, std.sys.SystemEnv, photobleed.formats.Codec } {
-            let dir = std.os.temp_dir(std.sys.temp_dir(), "photobleed-serve")?
-            defer serve_cleanup(dir)
-            let roots = serve_roots(["serve", "--automation-read-root", dir.clone(), "--automation-write-root", dir.clone()])?
-            defer ServeRoots.close(move roots)
-            let s = ServeSession.new()
-            let _ = rpc(mut s, roots, "doc.new", "{\"width\":6,\"height\":4}", true)?
-            let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
-            let copy = rpc(mut s, roots, "doc.save", "{\"path\":\"copy.pcraft\"}", true)?
-            assert copy.get("warnings")?.len() > 0 && s.docs[0].saved != s.docs[0].revision
-            let file = "{\"path\":\"native.pbleed\"}"
-            let _ = rpc(mut s, roots, "doc.save", file, true)?
-            assert s.docs[0].saved == s.docs[0].revision
-            let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
-            let _ = rpc(mut s, roots, "doc.save", file, false)?
-            assert s.docs[0].saved != s.docs[0].revision
-            std.os.symlink("native.pbleed", "$dir/link.pbleed")?
-            let _ = rpc(mut s, roots, "doc.open", "{\"path\":\"link.pbleed\"}", false)?
-            let _ = rpc(mut s, roots, "doc.save", "{\"path\":\"link.pbleed\"}", false)?
-            let opened = rpc(mut s, roots, "doc.open", file, true)?
-            assert opened.get("layers")?.as_u64() == .Some(2)
+    provide { std.os.Libc, std.sys.SystemEnv, photobleed.formats.Codec } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "photobleed-serve")?
+        defer serve_cleanup(dir)
+        let roots = serve_roots(["serve", "--automation-read-root", dir.clone(), "--automation-write-root", dir.clone()])?
+        defer ServeRoots.close(move roots)
+        let s = ServeSession.new()
+        let _ = rpc(mut s, roots, "doc.new", "{\"width\":6,\"height\":4}", true)?
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
+        let copy = rpc(mut s, roots, "doc.save", "{\"path\":\"copy.pcraft\"}", true)?
+        assert copy.get("warnings")?.len() > 0 && s.docs[0].saved != s.docs[0].revision
+        let file = "{\"path\":\"native.pbleed\"}"
+        let _ = rpc(mut s, roots, "doc.save", file, true)?
+        assert s.docs[0].saved == s.docs[0].revision
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"layer.new.layer\"}", true)?
+        let _ = rpc(mut s, roots, "doc.save", file, false)?
+        assert s.docs[0].saved != s.docs[0].revision
+        std.os.symlink("native.pbleed", "$dir/link.pbleed")?
+        let _ = rpc(mut s, roots, "doc.open", "{\"path\":\"link.pbleed\"}", false)?
+        let _ = rpc(mut s, roots, "doc.save", "{\"path\":\"link.pbleed\"}", false)?
+        let opened = rpc(mut s, roots, "doc.open", file, true)?
+        assert opened.get("layers")?.as_u64() == .Some(2)
+    }
+}
+
+test "serve borrows nested parameters, keeps null defaults and rejects partial names" {
+    provide { std.os.Libc, photobleed.formats.Codec } {
+        let s = ServeSession.new()
+        let roots = serve_roots(["serve"])?
+        defer ServeRoots.close(move roots)
+        for bad in ["width height", "width ", "wid", "", " width", "widthX"] {
+            let _ = rpc(mut s, roots, "doc.new", "{\"$bad\":1}", false)?
         }
+        let _ = rpc(mut s, roots, "doc.new", "{\"width\":3,\"height\":1}", true)?
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"image.adjustments.invert\",\"params\":null}", true)?
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"edit.undo\",\"params\":1}", false)?
+        assert s.docs[0].ed.can_undo()
+        let _ = rpc(mut s, roots, "engine.execute", "{\"command\":\"edit.undo\"}", true)?
+        assert s.docs[0].ed.can_redo()
     }
 }

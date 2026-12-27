@@ -63,7 +63,15 @@ pub fn Rect.union(a: Rect, b: Rect) -> Rect {
 }
 
 /// Row-major straight-alpha RGBA8, origin top left.
-pub struct Image { pub width: i32, pub height: i32, pub pixels: Vec<u8> }
+pub struct Image {
+    pub width: i32,
+    pub height: i32,
+    /// Empty in an image that shares its bytes.
+    pub pixels: Vec<u8>,
+    /// The id of the layer that holds the bytes, 0 for an image with its own. Only a layer duplicated
+    /// in a document names another. Read those through [Document.picture].
+    pub of: u64 = 0,
+}
 
 /// One byte per pixel, document sized; 255 is selected or visible.
 pub struct Mask {

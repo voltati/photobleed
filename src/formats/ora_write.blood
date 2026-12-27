@@ -47,8 +47,8 @@ priv fn ora_check(doc: photobleed.engine.Document) fails { Error } {
             if m.width != doc.width || m.height != doc.height || m.data.len() != doc.width.to_u64() * doc.height.to_u64() { fail .Corrupt }
         }
         if l.image.width != 0 || l.image.height != 0 { check_size(l.image.width, l.image.height)? }
-        if l.image.pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
-        let size = std.num.max(l.image.pixels.len(), 4u64)
+        if doc.picture(l).pixels.len() != l.image.width.to_u64() * l.image.height.to_u64() * 4 { fail .Corrupt }
+        let size = std.num.max(doc.picture(l).pixels.len(), 4u64)
         if size > remaining { fail .Size }
         remaining -= size
     }
@@ -70,8 +70,8 @@ priv fn OraWriter.add(mut out: OraWriter, path: str, data: [u8]) fails { Error }
 
 // Use document coordinates for masks. Erase RGB beneath zero alpha so the
 // exported PNG cannot reveal hidden pixels when its alpha channel is removed.
-priv fn ora_pixels(layer: photobleed.engine.Layer) -> photobleed.engine.Image {
-    let im = layer.image.duplicate()
+priv fn ora_pixels(layer: photobleed.engine.Layer, picture: photobleed.engine.Image) -> photobleed.engine.Image {
+    let im = picture.duplicate()
     let at = 0u64
     for y in 0..im.height {
         for x in 0..im.width {
@@ -89,8 +89,8 @@ priv fn ora_pixels(layer: photobleed.engine.Layer) -> photobleed.engine.Image {
     im
 }
 
-priv fn ora_png(mut out: OraWriter, l: photobleed.engine.Layer) needs { Codec } fails { Error } {
-    let im = ora_pixels(l)
+priv fn ora_png(mut out: OraWriter, l: photobleed.engine.Layer, picture: photobleed.engine.Image) needs { Codec } fails { Error } {
+    let im = ora_pixels(l, picture)
     let r = im.content_bounds()
     let x = if r.is_empty() { 0 } else { l.x + r.x }
     let y = if r.is_empty() { 0 } else { l.y + r.y }
@@ -131,7 +131,7 @@ priv fn ora_write_layers(mut out: OraWriter, doc: photobleed.engine.Document, pa
             out.stack.push_str(" isolation=\"$isolation\">")
             ora_write_layers(mut out, doc, l.id, depth + 1)?
             out.stack.push_str("</stack>")
-        } else { ora_png(mut out, l)? }
+        } else { ora_png(mut out, l, doc.picture(l))? }
     }
 }
 

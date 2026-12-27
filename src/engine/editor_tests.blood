@@ -25,7 +25,7 @@ priv fn digest(d: Document) -> u64 {
     for l in d.layers {
         h = mix_hash(mix_hash(mix_hash(h, l.id), l.parent), (l.x + 100000).to_u64())
         h = mix_hash(mix_hash(h, (l.y + 100000).to_u64()), (l.opacity * 1000.0).to_u64())
-        h = hash_bytes(h, l.image.pixels)
+        h = hash_bytes(h, d.picture(l).pixels)
         for b in std.bytes.of_str(l.name) { h = mix_hash(h, b.to_u64()) }
         for on in [l.visible, l.locked, l.clipped, l.mask_enabled] { h = mix_hash(h, if on { 1 } else { 2 }) }
         for b in std.bytes.of_str(l.blend.slug()) { h = mix_hash(h, b.to_u64()) }

@@ -70,7 +70,7 @@ test "fast adjustments equal the formulas on every kind of pixel" {
             let before = ed.doc.layers[0].image.duplicate()
             let r = ed.doc.layers[0].bounds()
             if ed.doc.selection is .Some(m) { r = r.intersect(m.bounds()) }
-            let want = adjusted_by_place(a, ed.doc.layers[0], r, ed.doc.selection)
+            let want = adjusted_by_place(a, ed.doc.layers[0], ed.doc.layers[0].image, r, ed.doc.selection)
             ed.adjust(a)?
             assert ed.doc.layers[0].image.pixels == want.pixels
             while ed.history_position() > start { ed.undo()? }
@@ -85,7 +85,7 @@ test "eight at once equal the hue formula on a grid of all colours" {
     let ed = Editor.new(move Document.from_image("p", move im)?)
     for a in many_adjusts() {
         if !(a is .HueSaturation { .. } | .BlackWhite { .. } | .Grayscale | .ChannelMixer { .. }) { continue }
-        let want = adjusted_by_place(a, ed.doc.layers[0], ed.doc.rect(), .None)
+        let want = adjusted_by_place(a, ed.doc.layers[0], ed.doc.layers[0].image, ed.doc.rect(), .None)
         ed.adjust(a)?
         assert ed.doc.layers[0].image.pixels == want.pixels
         if ed.can_undo() { ed.undo()? }

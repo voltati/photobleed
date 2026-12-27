@@ -58,12 +58,13 @@ fn Editor.reframe(mut ed: Editor, r: Rect, cut: bool, move masks: Vec<Option<Mas
         let b = ed.doc.layers[i].bounds()
         let part = b.intersect(r)
         if ed.doc.is_background(ed.doc.layers[i].id) && b != r {
+            ed.doc.own(i)
             let im = background_frame(ed.doc.layers[i], r, ed.paper)
             ed.swap_image(i, move im)
             ed.doc.layers[i].x = r.x
             ed.doc.layers[i].y = r.y
         } else if cut && ed.doc.layers[i].is_pixel() && part != b {
-            let im = ed.doc.layers[i].image.cropped(Rect.new(part.x - b.x, part.y - b.y, part.w, part.h))
+            let im = ed.doc.picture(ed.doc.layers[i]).cropped(Rect.new(part.x - b.x, part.y - b.y, part.w, part.h))
             ed.swap_image(i, move im)
             ed.doc.layers[i].x = if part.is_empty() { r.x } else { part.x }
             ed.doc.layers[i].y = if part.is_empty() { r.y } else { part.y }
@@ -104,7 +105,7 @@ pub fn Editor.resize_image(mut ed: Editor, w: i32, h: i32, method: Resample) fai
         let b = ed.doc.layers[i].bounds()
         let to = scaled_rect(b, sx, sy)
         if !b.is_empty() {
-            let im = scale_plane(ed.doc.layers[i].image, b, canvas.union(b), sx, sy, to, method)
+            let im = scale_plane(ed.doc.picture(ed.doc.layers[i]), b, canvas.union(b), sx, sy, to, method)
             ed.swap_image(i, move im)
         }
         ed.doc.layers[i].x = to.x
@@ -142,7 +143,7 @@ pub fn Editor.rotate_canvas(mut ed: Editor, quarter_turns: i32) fails { EditErro
     for i in 0..ed.doc.layers.len() {
         let b = ed.doc.layers[i].bounds()
         if !b.is_empty() {
-            let im = ed.doc.layers[i].image.turned(q)
+            let im = ed.doc.picture(ed.doc.layers[i]).turned(q)
             ed.swap_image(i, move im)
         }
         let x = coord(b.x)
@@ -169,7 +170,7 @@ pub fn Editor.flip_canvas(mut ed: Editor, horizontal: bool) fails { EditError } 
     for i in 0..ed.doc.layers.len() {
         let b = ed.doc.layers[i].bounds()
         if !b.is_empty() {
-            let im = ed.doc.layers[i].image.flipped(horizontal)
+            let im = ed.doc.picture(ed.doc.layers[i]).flipped(horizontal)
             ed.swap_image(i, move im)
         }
         if horizontal { ed.doc.layers[i].x = ed.doc.width - coord(b.x) - b.w } else { ed.doc.layers[i].y = ed.doc.height - coord(b.y) - b.h }
@@ -207,12 +208,12 @@ pub fn Editor.transform_layer(mut ed: Editor, id: u64, t: Transform, method: Res
 }
 
 fn Editor.transform_at(mut ed: Editor, i: u64, label: str, t: Transform, method: Resample) fails { EditError } {
-    let content = ed.doc.layers[i].image.content_bounds()
+    let content = ed.doc.picture(ed.doc.layers[i]).content_bounds()
     if content.is_empty() { return }
     let from = Rect.new(ed.doc.layers[i].x + content.x, ed.doc.layers[i].y + content.y, content.w, content.h)
     if ed.doc.selection is .Some(_) { return ed.transform_selected(i, label, t, method)? }
     let p = Placement.new(from, t)?
-    let to = p.place(ed.doc.layers[i].image.cropped(content), from, true, method)?
+    let to = p.place(ed.doc.picture(ed.doc.layers[i]).cropped(content), from, true, method)?
     let changed: Option<Mask> = .None
     if ed.doc.layers[i].mask is .Some(m) {
         let part = m.content()
@@ -241,7 +242,7 @@ fn Editor.transform_selected(mut ed: Editor, i: u64, label: str, t: Transform, m
     let sel = if ed.doc.selection is .Some(m) { m.duplicate() } else { return }
     let box = sel.bounds()
     let l: view Layer = ed.doc.layers[i]
-    let content = l.image.content_bounds()
+    let content = ed.doc.picture(l).content_bounds()
     if box.intersect(Rect.new(l.x + content.x, l.y + content.y, content.w, content.h)).is_empty() { fail EditError.BadArgument }
     let c = ed.lift_selected(i)?
     let p = Placement.new(box, t)?
@@ -300,8 +301,8 @@ fn Editor.lift_selected(ed: Editor, i: u64) -> Lifted fails { EditError } {
     let sel = ed.selected()?
     let r = sel.bounds().intersect(l.bounds())
     if r.is_empty() { fail EditError.NoSelection }
-    let piece = l.image.cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
-    let rest = l.image.duplicate()
+    let piece = ed.doc.picture(l).cropped(Rect.new(r.x - l.x, r.y - l.y, r.w, r.h))
+    let rest = ed.doc.picture(l).duplicate()
     let background = ed.doc.is_background(l.id)
     for y in r.y..r.y + r.h {
         for x in r.x..r.x + r.w {

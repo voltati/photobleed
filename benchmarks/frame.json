@@ -1,5 +1,5 @@
 {
-  "time_utc": "2026-12-27T20:43:04Z",
+  "time_utc": "2026-12-27T21:12:13Z",
   "host": "Linux-7.3.10-300.fc45.x86_64-x86_64-with-glibc2.44",
   "cpu_model": "Intel(R) Core(TM) 7 240H",
   "temporary_storage": {
@@ -7,9 +7,9 @@
     "filesystem": "btrfs"
   },
   "load": [
-    3.78076171875,
-    4.8701171875,
-    4.19775390625
+    4.5673828125,
+    8.33154296875,
+    8.35888671875
   ],
   "pillow": "12.3.0",
   "python": "3.15.3",
@@ -43,8 +43,8 @@
   },
   "binaries": {
     "photobleed": {
-      "bytes": 2240128,
-      "sha256": "f096dcee4e45fcba09fae36fe533ec3c41304415900252ff0f0db138cb17a57d"
+      "bytes": 2121920,
+      "sha256": "5ae4f5e314335c054d7cb5ae48399b53ac63ec10b4afe00165ff4cb92c3cb994"
     },
     "photocraft": {
       "bytes": 134417048,
@@ -134,21 +134,21 @@
       ],
       "photobleed": {
         "milliseconds": {
-          "serve.open": 33.33437,
-          "serve.invert": 2.752019,
-          "serve.undo": 0.112629,
-          "serve.redo": 0.069473,
-          "serve.levels": 6.972274,
-          "serve.brightness": 6.670808,
-          "serve.rotate90": 5.408008,
-          "serve.half": 12.04058,
-          "serve.duplicate": 1.085724,
-          "serve.gaussian3": 25.055484,
-          "serve.export": 21.57897,
-          "cli.help": 17.34087,
-          "cli.invert": 72.656354,
-          "cli.brightness_rotate": 83.090512,
-          "cli.nine_adjustments": 68.237073
+          "serve.open": 23.251879,
+          "serve.invert": 1.121152,
+          "serve.undo": 0.028207,
+          "serve.redo": 0.007172,
+          "serve.levels": 2.733221,
+          "serve.brightness": 2.590816,
+          "serve.rotate90": 1.85775,
+          "serve.half": 6.632419,
+          "serve.duplicate": 0.01175,
+          "serve.gaussian3": 14.282483,
+          "serve.export": 19.416476,
+          "cli.help": 3.36268,
+          "cli.invert": 47.958964,
+          "cli.brightness_rotate": 50.997363,
+          "cli.nine_adjustments": 40.180076
         },
         "png_bytes": {
           "serve.export": 1780921,
@@ -159,21 +159,21 @@
       },
       "photocraft": {
         "milliseconds": {
-          "serve.open": 28.551529,
-          "serve.invert": 14.709383,
-          "serve.undo": 0.069545,
-          "serve.redo": 0.025164,
-          "serve.levels": 23.403275,
-          "serve.brightness": 19.819953,
-          "serve.rotate90": 150.027951,
-          "serve.half": 16.753259,
-          "serve.duplicate": 0.275944,
-          "serve.gaussian3": 42.987082,
-          "serve.export": 102.609998,
-          "cli.help": 7.773569,
-          "cli.invert": 196.194647,
-          "cli.brightness_rotate": 388.620506,
-          "cli.nine_adjustments": 349.060753
+          "serve.open": 21.14514,
+          "serve.invert": 11.640282,
+          "serve.undo": 0.052552,
+          "serve.redo": 0.01729,
+          "serve.levels": 15.019299,
+          "serve.brightness": 13.705966,
+          "serve.rotate90": 130.795721,
+          "serve.half": 14.093753,
+          "serve.duplicate": 0.047006,
+          "serve.gaussian3": 37.588216,
+          "serve.export": 75.068852,
+          "cli.help": 7.579994,
+          "cli.invert": 128.131397,
+          "cli.brightness_rotate": 272.155964,
+          "cli.nine_adjustments": 303.624431
         },
         "png_bytes": {
           "serve.export": 1532612,
@@ -190,21 +190,21 @@
       ],
       "photocraft": {
         "milliseconds": {
-          "serve.open": 36.144329,
-          "serve.invert": 21.980694,
-          "serve.undo": 0.181396,
-          "serve.redo": 0.161832,
-          "serve.levels": 34.37713,
-          "serve.brightness": 20.0575,
-          "serve.rotate90": 139.60478,
-          "serve.half": 16.400196,
-          "serve.duplicate": 0.048791,
-          "serve.gaussian3": 37.635009,
-          "serve.export": 82.590634,
-          "cli.help": 5.519077,
-          "cli.invert": 154.220469,
-          "cli.brightness_rotate": 246.395794,
-          "cli.nine_adjustments": 278.55273
+          "serve.open": 34.634597,
+          "serve.invert": 18.899928,
+          "serve.undo": 0.146734,
+          "serve.redo": 0.124332,
+          "serve.levels": 23.311911,
+          "serve.brightness": 17.980871,
+          "serve.rotate90": 171.406127,
+          "serve.half": 18.325257,
+          "serve.duplicate": 0.054976,
+          "serve.gaussian3": 65.570686,
+          "serve.export": 82.378818,
+          "cli.help": 7.024518,
+          "cli.invert": 135.247761,
+          "cli.brightness_rotate": 261.204264,
+          "cli.nine_adjustments": 243.880474
         },
         "png_bytes": {
           "serve.export": 1532612,
@@ -215,21 +215,21 @@
       },
       "photobleed": {
         "milliseconds": {
-          "serve.open": 23.047907,
-          "serve.invert": 1.367394,
-          "serve.undo": 0.018257,
-          "serve.redo": 0.127362,
-          "serve.levels": 3.299174,
-          "serve.brightness": 3.054947,
-          "serve.rotate90": 3.380597,
-          "serve.half": 11.380343,
-          "serve.duplicate": 0.932915,
-          "serve.gaussian3": 18.317692,
-          "serve.export": 16.817787,
-          "cli.help": 16.486332,
-          "cli.invert": 64.875967,
-          "cli.brightness_rotate": 43.508392,
-          "cli.nine_adjustments": 57.444947
+          "serve.open": 13.420369,
+          "serve.invert": 0.940073,
+          "serve.undo": 0.010923,
+          "serve.redo": 0.00725,
+          "serve.levels": 2.171824,
+          "serve.brightness": 2.073532,
+          "serve.rotate90": 1.463267,
+          "serve.half": 4.701869,
+          "serve.duplicate": 0.011512,
+          "serve.gaussian3": 10.445283,
+          "serve.export": 19.152476,
+          "cli.help": 7.240682,
+          "cli.invert": 68.386036,
+          "cli.brightness_rotate": 80.04167,
+          "cli.nine_adjustments": 46.471138
         },
         "png_bytes": {
           "serve.export": 1780921,
@@ -246,21 +246,21 @@
       ],
       "photobleed": {
         "milliseconds": {
-          "serve.open": 20.832546,
-          "serve.invert": 1.379622,
-          "serve.undo": 0.066671,
-          "serve.redo": 0.087243,
-          "serve.levels": 3.194709,
-          "serve.brightness": 3.048985,
-          "serve.rotate90": 3.254187,
-          "serve.half": 7.826893,
-          "serve.duplicate": 0.908883,
-          "serve.gaussian3": 16.774063,
-          "serve.export": 15.935392,
-          "cli.help": 14.000223,
-          "cli.invert": 67.340976,
-          "cli.brightness_rotate": 73.049541,
-          "cli.nine_adjustments": 67.44309
+          "serve.open": 31.700301,
+          "serve.invert": 1.851108,
+          "serve.undo": 0.168575,
+          "serve.redo": 0.099264,
+          "serve.levels": 4.635675,
+          "serve.brightness": 5.255552,
+          "serve.rotate90": 3.289451,
+          "serve.half": 11.228649,
+          "serve.duplicate": 0.143653,
+          "serve.gaussian3": 23.236045,
+          "serve.export": 21.270355,
+          "cli.help": 7.300078,
+          "cli.invert": 74.158072,
+          "cli.brightness_rotate": 71.778685,
+          "cli.nine_adjustments": 49.292204
         },
         "png_bytes": {
           "serve.export": 1780921,
@@ -271,21 +271,21 @@
       },
       "photocraft": {
         "milliseconds": {
-          "serve.open": 29.164306,
-          "serve.invert": 16.871108,
-          "serve.undo": 0.121244,
-          "serve.redo": 0.117432,
-          "serve.levels": 21.167662,
-          "serve.brightness": 19.019844,
-          "serve.rotate90": 151.949074,
-          "serve.half": 18.279154,
-          "serve.duplicate": 0.049113,
-          "serve.gaussian3": 45.158772,
-          "serve.export": 72.379979,
-          "cli.help": 6.084203,
-          "cli.invert": 153.2084,
-          "cli.brightness_rotate": 261.58668,
-          "cli.nine_adjustments": 273.429434
+          "serve.open": 39.732478,
+          "serve.invert": 20.79627,
+          "serve.undo": 0.141796,
+          "serve.redo": 0.03076,
+          "serve.levels": 25.615228,
+          "serve.brightness": 20.158715,
+          "serve.rotate90": 189.390236,
+          "serve.half": 20.604916,
+          "serve.duplicate": 0.063082,
+          "serve.gaussian3": 51.790606,
+          "serve.export": 94.076405,
+          "cli.help": 4.371816,
+          "cli.invert": 460.258492,
+          "cli.brightness_rotate": 587.189882,
+          "cli.nine_adjustments": 489.801307
         },
         "png_bytes": {
           "serve.export": 1532612,
@@ -574,177 +574,177 @@
   },
   "medians": {
     "serve.open": {
-      "photobleed_ms": 23.047907,
-      "photocraft_ms": 29.164306,
-      "photocraft_over_photobleed": 1.2653776327716006,
+      "photobleed_ms": 23.251879,
+      "photocraft_ms": 34.634597,
+      "photocraft_over_photobleed": 1.4895397055868045,
       "range_ms": {
         "photobleed": [
-          20.832546,
-          33.33437
+          13.420369,
+          31.700301
         ],
         "photocraft": [
-          28.551529,
-          36.144329
+          21.14514,
+          39.732478
         ]
       },
       "png_bytes": {}
     },
     "serve.invert": {
-      "photobleed_ms": 1.379622,
-      "photocraft_ms": 16.871108,
-      "photocraft_over_photobleed": 12.228790204853214,
+      "photobleed_ms": 1.121152,
+      "photocraft_ms": 18.899928,
+      "photocraft_over_photobleed": 16.857596472200022,
       "range_ms": {
         "photobleed": [
-          1.367394,
-          2.752019
+          0.940073,
+          1.851108
         ],
         "photocraft": [
-          14.709383,
-          21.980694
+          11.640282,
+          20.79627
         ]
       },
       "png_bytes": {}
     },
     "serve.undo": {
-      "photobleed_ms": 0.066671,
-      "photocraft_ms": 0.121244,
-      "photocraft_over_photobleed": 1.8185417947833393,
+      "photobleed_ms": 0.028207,
+      "photocraft_ms": 0.141796,
+      "photocraft_over_photobleed": 5.026979118658489,
       "range_ms": {
         "photobleed": [
-          0.018257,
-          0.112629
+          0.010923,
+          0.168575
         ],
         "photocraft": [
-          0.069545,
-          0.181396
+          0.052552,
+          0.146734
         ]
       },
       "png_bytes": {}
     },
     "serve.redo": {
-      "photobleed_ms": 0.087243,
-      "photocraft_ms": 0.117432,
-      "photocraft_over_photobleed": 1.3460334926584367,
+      "photobleed_ms": 0.00725,
+      "photocraft_ms": 0.03076,
+      "photocraft_over_photobleed": 4.242758620689655,
       "range_ms": {
         "photobleed": [
-          0.069473,
-          0.127362
+          0.007172,
+          0.099264
         ],
         "photocraft": [
-          0.025164,
-          0.161832
+          0.01729,
+          0.124332
         ]
       },
       "png_bytes": {}
     },
     "serve.levels": {
-      "photobleed_ms": 3.299174,
-      "photocraft_ms": 23.403275,
-      "photocraft_over_photobleed": 7.093677084021637,
+      "photobleed_ms": 2.733221,
+      "photocraft_ms": 23.311911,
+      "photocraft_over_photobleed": 8.529098451972965,
       "range_ms": {
         "photobleed": [
-          3.194709,
-          6.972274
+          2.171824,
+          4.635675
         ],
         "photocraft": [
-          21.167662,
-          34.37713
+          15.019299,
+          25.615228
         ]
       },
       "png_bytes": {}
     },
     "serve.brightness": {
-      "photobleed_ms": 3.054947,
-      "photocraft_ms": 19.819953,
-      "photocraft_over_photobleed": 6.487822210990895,
+      "photobleed_ms": 2.590816,
+      "photocraft_ms": 17.980871,
+      "photocraft_over_photobleed": 6.940234659659351,
       "range_ms": {
         "photobleed": [
-          3.048985,
-          6.670808
+          2.073532,
+          5.255552
         ],
         "photocraft": [
-          19.019844,
-          20.0575
+          13.705966,
+          20.158715
         ]
       },
       "png_bytes": {}
     },
     "serve.rotate90": {
-      "photobleed_ms": 3.380597,
-      "photocraft_ms": 150.027951,
-      "photocraft_over_photobleed": 44.37912918931183,
+      "photobleed_ms": 1.85775,
+      "photocraft_ms": 171.406127,
+      "photocraft_over_photobleed": 92.26544314358767,
       "range_ms": {
         "photobleed": [
-          3.254187,
-          5.408008
+          1.463267,
+          3.289451
         ],
         "photocraft": [
-          139.60478,
-          151.949074
+          130.795721,
+          189.390236
         ]
       },
       "png_bytes": {}
     },
     "serve.half": {
-      "photobleed_ms": 11.380343,
-      "photocraft_ms": 16.753259,
-      "photocraft_over_photobleed": 1.472122501052912,
+      "photobleed_ms": 6.632419,
+      "photocraft_ms": 18.325257,
+      "photocraft_over_photobleed": 2.762982405062165,
       "range_ms": {
         "photobleed": [
-          7.826893,
-          12.04058
+          4.701869,
+          11.228649
         ],
         "photocraft": [
-          16.400196,
-          18.279154
+          14.093753,
+          20.604916
         ]
       },
       "png_bytes": {}
     },
     "serve.duplicate": {
-      "photobleed_ms": 0.932915,
-      "photocraft_ms": 0.049113,
-      "photocraft_over_photobleed": 0.052644667520620844,
+      "photobleed_ms": 0.01175,
+      "photocraft_ms": 0.054976,
+      "photocraft_over_photobleed": 4.678808510638298,
       "range_ms": {
         "photobleed": [
-          0.908883,
-          1.085724
+          0.011512,
+          0.143653
         ],
         "photocraft": [
-          0.048791,
-          0.275944
+          0.047006,
+          0.063082
         ]
       },
       "png_bytes": {}
     },
     "serve.gaussian3": {
-      "photobleed_ms": 18.317692,
-      "photocraft_ms": 42.987082,
-      "photocraft_over_photobleed": 2.3467520908201753,
+      "photobleed_ms": 14.282483,
+      "photocraft_ms": 51.790606,
+      "photocraft_over_photobleed": 3.6261626217234078,
       "range_ms": {
         "photobleed": [
-          16.774063,
-          25.055484
+          10.445283,
+          23.236045
         ],
         "photocraft": [
-          37.635009,
-          45.158772
+          37.588216,
+          65.570686
         ]
       },
       "png_bytes": {}
     },
     "serve.export": {
-      "photobleed_ms": 16.817787,
-      "photocraft_ms": 82.590634,
-      "photocraft_over_photobleed": 4.910909740978406,
+      "photobleed_ms": 19.416476,
+      "photocraft_ms": 82.378818,
+      "photocraft_over_photobleed": 4.24272756807157,
       "range_ms": {
         "photobleed": [
-          15.935392,
-          21.57897
+          19.152476,
+          21.270355
         ],
         "photocraft": [
-          72.379979,
-          102.609998
+          75.068852,
+          94.076405
         ]
       },
       "png_bytes": {
@@ -753,33 +753,33 @@
       }
     },
     "cli.help": {
-      "photobleed_ms": 16.486332,
-      "photocraft_ms": 6.084203,
-      "photocraft_over_photobleed": 0.36904527944724147,
+      "photobleed_ms": 7.240682,
+      "photocraft_ms": 7.024518,
+      "photocraft_over_photobleed": 0.970145906145305,
       "range_ms": {
         "photobleed": [
-          14.000223,
-          17.34087
+          3.36268,
+          7.300078
         ],
         "photocraft": [
-          5.519077,
-          7.773569
+          4.371816,
+          7.579994
         ]
       },
       "png_bytes": {}
     },
     "cli.invert": {
-      "photobleed_ms": 67.340976,
-      "photocraft_ms": 154.220469,
-      "photocraft_over_photobleed": 2.2901430623755736,
+      "photobleed_ms": 68.386036,
+      "photocraft_ms": 135.247761,
+      "photocraft_over_photobleed": 1.9777102009538905,
       "range_ms": {
         "photobleed": [
-          64.875967,
-          72.656354
+          47.958964,
+          74.158072
         ],
         "photocraft": [
-          153.2084,
-          196.194647
+          128.131397,
+          460.258492
         ]
       },
       "png_bytes": {
@@ -788,17 +788,17 @@
       }
     },
     "cli.brightness_rotate": {
-      "photobleed_ms": 73.049541,
-      "photocraft_ms": 261.58668,
-      "photocraft_over_photobleed": 3.5809489891250648,
+      "photobleed_ms": 71.778685,
+      "photocraft_ms": 272.155964,
+      "photocraft_over_photobleed": 3.7915986340513204,
       "range_ms": {
         "photobleed": [
-          43.508392,
-          83.090512
+          50.997363,
+          80.04167
         ],
         "photocraft": [
-          246.395794,
-          388.620506
+          261.204264,
+          587.189882
         ]
       },
       "png_bytes": {
@@ -807,17 +807,17 @@
       }
     },
     "cli.nine_adjustments": {
-      "photobleed_ms": 67.44309,
-      "photocraft_ms": 278.55273,
-      "photocraft_over_photobleed": 4.1301893196174735,
+      "photobleed_ms": 46.471138,
+      "photocraft_ms": 303.624431,
+      "photocraft_over_photobleed": 6.533612992218956,
       "range_ms": {
         "photobleed": [
-          57.444947,
-          68.237073
+          40.180076,
+          49.292204
         ],
         "photocraft": [
-          273.429434,
-          349.060753
+          243.880474,
+          489.801307
         ]
       },
       "png_bytes": {
